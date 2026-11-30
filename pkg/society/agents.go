@@ -217,6 +217,11 @@ func builtinDecision(v Observation, t Team) Decision {
 	}
 	return defaultDecision(v, t.Policy)
 }
+
+// BuiltinDecision applies the configured built-in strategy for a team.
+// Experiment adapters use it when overriding only one phase of a simulation.
+func BuiltinDecision(v Observation, t Team) Decision { return builtinDecision(v, t) }
+
 func initialPlot(v Observation) int {
 	total := 0
 	for _, p := range v.Plots {
