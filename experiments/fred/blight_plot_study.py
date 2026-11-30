@@ -10,6 +10,8 @@ import statistics
 import subprocess
 import tempfile
 
+from blight_sweep_figure import LEVELS, save_sweep
+
 ROOT = Path(__file__).resolve().parents[2]
 OUT = Path(".local/agent-experiments/fred-blight")
 SEED, SEEDS, DAYS, MONTHS = 42, 12, 30, 4
@@ -162,13 +164,20 @@ def main():
     parser.add_argument("--months", type=int, default=MONTHS, help="monthly resets per world")
     parser.add_argument("--starting-stock", type=float, default=0.8)
     parser.add_argument("--weather-persistence", type=float, default=0.6)
-    parser.add_argument("--blight", type=float, default=0.12)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--blight", type=float, default=0.12)
+    mode.add_argument("--levels", nargs="*", type=int, metavar="PERCENT",
+                      help="draw a multi-panel sweep; default levels: 0 4 8 12 20 32")
+
     parser.add_argument("--growth-percent", type=int, default=40)
     parser.add_argument("--daily-food", type=int, default=2)
     parser.add_argument("--output-dir", type=Path, default=OUT, help="local directory for CSV, report and SVG")
     args = parser.parse_args()
     if args.seeds < 2 or args.days < 1 or args.months < 1:
         parser.error("use at least two seeds and positive days/months")
+    levels = sorted(set(args.levels or LEVELS)) if args.levels is not None else None
+    if levels and (len(levels) < 2 or min(levels) < 0 or max(levels) > 96):
+        parser.error("--levels needs at least two distinct percentages between 0 and 96")
     SEED, SEEDS, DAYS, MONTHS = args.seed, args.seeds, args.days, args.months
     OUT = args.output_dir if args.output_dir.is_absolute() else ROOT / args.output_dir
     OUT.mkdir(parents=True, exist_ok=True)
@@ -182,8 +191,24 @@ def main():
         env = dict(os.environ)
         env["GOCACHE"] = str(Path(tmp) / "gocache")
         subprocess.run(["go", "build", "-tags", "agent", "-o", str(binary), "."], cwd=stage, env=env, check=True)
-        csv_path = OUT / "blight-plot-results.csv"
-        subprocess.run([str(binary), "-seed", str(SEED), "-seeds", str(SEEDS), "-days", str(DAYS), "-months", str(MONTHS), "-starting-stock", str(args.starting_stock), "-weather-persistence", str(args.weather_persistence), "-blight", str(args.blight), "-growth-percent", str(args.growth_percent), "-daily-food", str(args.daily_food), "-output", str(csv_path)], cwd=ROOT, env=env, check=True)
+        common = [str(binary), "-seed", str(SEED), "-seeds", str(SEEDS),
+                  "-days", str(DAYS), "-months", str(MONTHS),
+                  "-starting-stock", str(args.starting_stock),
+                  "-weather-persistence", str(args.weather_persistence),
+                  "-growth-percent", str(args.growth_percent), "-daily-food", str(args.daily_food)]
+        if levels:
+            rows = []
+            csv_path = stage / "level.csv"
+            for level in levels:
+                subprocess.run([*common, "-blight", str(level / 100), "-output", str(csv_path)],
+                               cwd=ROOT, env=env, check=True)
+                with csv_path.open(newline="") as stream:
+                    rows.extend(dict(blight_pct=level, **row) for row in csv.DictReader(stream))
+            save_sweep(rows, OUT, SEED, SEEDS, DAYS, MONTHS, levels)
+            print(f"Wrote {OUT / 'blight-sweep.svg'} and {OUT / 'blight-sweep.csv'}")
+            return
+        subprocess.run([*common, "-blight", str(args.blight),
+                        "-output", str(OUT / "blight-plot-results.csv")], cwd=ROOT, env=env, check=True)
     with (OUT / "blight-plot-results.csv").open(newline="") as stream:
         analyze(list(csv.DictReader(stream)), args)
     print(f"Wrote {OUT / 'BLIGHT_PLOT_RESULTS.md'} and {OUT / 'blight-plot-comparison.svg'}")
