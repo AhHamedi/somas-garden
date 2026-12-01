@@ -1,16 +1,24 @@
 //go:build agent
 
 // somas:api=9
-// Dialists v3. Our team's dials are fixed at:
-// entrepreneurial 1, power 0.1, generosity 0.5, restraint 0.4.
+// Dialists v4. Our team's dials are fixed at:
+// entrepreneurial 0.1, power 0.1, generosity 0.6, restraint 0.4.
+// Re-tuned on the current rules; each dial is the middle of its tied range.
 package main
 
 import "math"
 
 const (
-	generosity = 0.5
-	restraint  = 0.4
+	entrepreneurial = 0.1
+	generosity      = 0.6
+	restraint       = 0.4
 )
+
+// chance is a private draw in [0, 1). The salt keeps separate choices
+// independent of each other.
+func chance(v View, salt int64) float64 {
+	return NewRandom(v.RandomSeed*31 + salt).Float64()
+}
 
 func Decide(v View) Action {
 	a := Action{}
@@ -37,14 +45,15 @@ func Decide(v View) Action {
 		a.Harvest = harvest(v)
 	case "pledges":
 		// help pay for founding a government
-		if !plot.Government {
+		if !plot.Government && chance(v, 1) < entrepreneurial {
 			pledge := math.Min(freeMind(v)-v.Settings.ProposalCost, v.Settings.GovernmentCost/4)
 			if pledge > 0 {
 				a.Pledge = map[string]float64{"local": pledge}
 			}
 		}
 	case "proposals":
-		if p, ok := nextMotion(v); ok {
+		// one motion from a few of us is enough; the rest save their mind
+		if p, ok := nextMotion(v); ok && chance(v, 2) < entrepreneurial {
 			if freeMind(v) >= v.Settings.ProposalCost {
 				a.Proposals = []Proposal{p}
 			}
@@ -179,15 +188,22 @@ func pending(v View, o Proposal) bool {
 // Back institutions and our quota, oppose anything that weakens them.
 func votes(v View) []VoteChoice {
 	var out []VoteChoice
-	for _, q := range v.Proposals {
+	for i, q := range v.Proposals {
 		if q.Status != "open" || q.Plot != v.Self.Plot || len(out) >= v.Self.VotingTokens {
 			continue
+		}
+		// back an institution only some of the time: one Yes is enough to pass
+		yes := func() string {
+			if chance(v, 100+int64(i)) < entrepreneurial {
+				return "yes"
+			}
+			return ""
 		}
 		choice := ""
 		in := q.Input
 		switch {
 		case in.Kind == "found" || in.Kind == "elect":
-			choice = "yes"
+			choice = yes()
 		case in.Kind == "revoke" || in.Kind == "dissolve":
 			choice = "no"
 		case in.Key == "quota":
@@ -195,14 +211,14 @@ func votes(v View) []VoteChoice {
 			if in.Kind != "policy" || in.Rule.Mode != "limited" {
 				choice = "no"
 			} else if math.Abs(in.Rule.Amount-level) <= 1 {
-				choice = "yes"
+				choice = yes()
 			} else if in.Rule.Amount < level-1 {
 				choice = "no" // too tight, nothing left to donate
 			}
 		case in.Kind == "repeal" && in.Key == "harvestOrder":
 			choice = "no"
 		case in.Kind == "policy" && in.Key == "harvestOrder":
-			choice = "yes"
+			choice = yes()
 			if in.Rule.Mode == "random" {
 				choice = "no"
 			}
