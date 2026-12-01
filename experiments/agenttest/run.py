@@ -1,50 +1,77 @@
 #!/usr/bin/env python3
-"""Build a team's agent package and run its shared experiment CLI."""
+"""Run a coursework Go agent against built-in policies with the game's worker."""
 
 import argparse
+import json
+import os
 from pathlib import Path
 import shutil
-import os
 import subprocess
-import tempfile
+
 
 ROOT = Path(__file__).resolve().parents[2]
+MAX_SOURCE_BYTES = 64 * 1024
+
+
+def load_sources(entry, helpers):
+    total = 0
+
+    def read_source(path):
+        nonlocal total
+        if path.suffix != ".go" or path.is_symlink() or not path.is_file():
+            raise ValueError(f"expected a regular Go source file: {path}")
+        with path.open("rb") as source:
+            data = source.read(MAX_SOURCE_BYTES - total + 1)
+        total += len(data)
+        if total > MAX_SOURCE_BYTES:
+            raise ValueError("agent sources exceed 64 KiB combined")
+        return data.decode("utf-8")
+
+    payload = {"name": "Experiment", "source": read_source(entry)}
+    if helpers:
+        payload["files"] = [
+            [path.name, read_source(path)]
+            for path in sorted(helpers, key=lambda path: path.name)
+        ]
+    return payload
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     source = parser.add_mutually_exclusive_group(required=True)
-    source.add_argument("--strategy-dir", help="Go package containing the team's agent and adapter")
-    source.add_argument("--agent-file", action="append", help="agent source file; repeat for multiple files. The shared adapter is staged automatically")
-    parser.add_argument("args", nargs=argparse.REMAINDER, help="flags passed to the experiment runner; put -- before them")
+    source.add_argument("--strategy-dir", type=Path,
+                        help="team directory with agent.go and its Go helpers")
+    source.add_argument("--agent-file", type=Path, action="append",
+                        help="entry source implementing Decide; repeat for helpers")
+    parser.add_argument("args", nargs=argparse.REMAINDER,
+                        help="experiment flags after --")
     options = parser.parse_args()
-    command_args = options.args[1:] if options.args[:1] == ["--"] else options.args
-    staging = tempfile.TemporaryDirectory(prefix="build-", dir=ROOT / "experiments" / "agenttest") if options.agent_file else None
+    if options.strategy_dir is not None:
+        directory = options.strategy_dir
+        if directory.is_symlink() or not directory.is_dir():
+            parser.error(f"expected a team directory: {directory}")
+        entry = directory / "agent.go"
+        helpers = [path for path in directory.glob("*.go") if path != entry]
+    else:
+        entry, *helpers = options.agent_file
     try:
-        if options.agent_file:
-            stage = Path(staging.name)
-            for index, source_path in enumerate(options.agent_file):
-                source_file = Path(source_path).resolve()
-                if not source_file.is_file():
-                    raise SystemExit(f"agent source file not found: {source_path}")
-                shutil.copyfile(source_file, stage / f"agent_{index}.go")
-            shutil.copyfile(ROOT / "experiments" / "agenttest" / "strategy_main.go.tmpl", stage / "experiment_main.go")
-            package = "./" + stage.relative_to(ROOT).as_posix()
-        else:
-            strategy = (ROOT / options.strategy_dir).resolve()
-            try:
-                package = "./" + strategy.relative_to(ROOT).as_posix()
-            except ValueError as exc:
-                raise SystemExit("strategy directory must be inside the repository") from exc
-        with tempfile.TemporaryDirectory(prefix="agent-experiment-") as tmp:
-            binary = Path(tmp) / "agent-experiment"
-            env = os.environ.copy()
-            env["GOCACHE"] = str(Path(tmp) / "gocache")
-            subprocess.run(["go", "build", "-tags", "agent", "-o", str(binary), package], cwd=ROOT, env=env, check=True)
-            return subprocess.run([str(binary), *command_args], cwd=ROOT, env=env).returncode
-    finally:
-        if staging:
-            staging.cleanup()
+        payload = load_sources(entry, helpers)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+
+    configured = os.environ.get("GO_BINARY")
+    local = ROOT / ".tools" / "go" / "bin" / ("go.exe" if os.name == "nt" else "go")
+    go = shutil.which(configured) if configured else (str(local) if local.is_file() else shutil.which("go"))
+    if not go:
+        parser.error("install Go or set GO_BINARY to its executable")
+    go = str(Path(go).resolve())
+    args = options.args[1:] if options.args[:1] == ["--"] else options.args
+    return subprocess.run(
+        [go, "run", "./cmd/agenttest", *args],
+        cwd=ROOT,
+        env={**os.environ, "GO_BINARY": go},
+        input=json.dumps(payload).encode("utf-8"),
+    ).returncode
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-// Package agenttest runs a compiled team strategy against built-in policies
+// Package agenttest runs a team strategy against built-in policies
 // across seeds and configurable simulation settings.
 package agenttest
 
@@ -10,18 +10,17 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"reflect"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"selforg-garden/pkg/society"
 )
-
-// DecideFunc is the public strategy contract implemented by each team's agent.
-type DecideFunc func(society.Observation) society.Decision
 
 type Config struct {
 	AgentName       string
@@ -49,15 +48,6 @@ type configFile struct {
 	Output          string                       `json:"output"`
 }
 
-// Main is the shared command-line entry point. A group's tiny adapter calls
-// Main(Decide) from the same package as its strategy source.
-func Main(decide DecideFunc) {
-	if err := run(decide, os.Args[1:]); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(2)
-	}
-}
-
 func defaults() Config {
 	policies := society.DefaultTeams()
 	opponents := make([]string, len(policies))
@@ -67,7 +57,8 @@ func defaults() Config {
 	return Config{AgentName: "TeamAgent", FirstSeed: 42, Seeds: 1, AgentCopies: 10, OpponentCopies: 10, Opponents: opponents, Settings: society.DefaultSettings(), Sweep: map[string][]json.RawMessage{}}
 }
 
-func run(decide DecideFunc, args []string) error {
+// Run attaches the caller's strategy runtime to each world and closes it before the next run.
+func Run(attach func(*society.World) (func(), error), args []string) error {
 	cfg := defaults()
 	configPath := configArg(args)
 	if configPath != "" {
@@ -104,6 +95,9 @@ func run(decide DecideFunc, args []string) error {
 	if *seeds < 1 || *agentCopies < 1 || *opponentCopies < 1 {
 		return errors.New("seeds and team sizes must be positive")
 	}
+	if *seed > math.MaxInt64-int64(*seeds-1) {
+		return errors.New("seed sequence exceeds the signed 64-bit range")
+	}
 	cfg.AgentName, cfg.FirstSeed, cfg.Seeds = *name, *seed, *seeds
 	cfg.AgentCopies, cfg.OpponentCopies = *agentCopies, *opponentCopies
 	cfg.Settings.Days, cfg.Settings.Months, cfg.Settings.Plots = *days, *months, *plots
@@ -125,9 +119,6 @@ func run(decide DecideFunc, args []string) error {
 	if err := addSweeps(cfg.Settings, cfg.Sweep, sweeps); err != nil {
 		return err
 	}
-	if _, ok := cfg.Sweep["copies"]; ok {
-		return errors.New("sweep team population with -agent-copies or -opponent-copies, not the settings copies field")
-	}
 	axes, err := validateSweeps(cfg.Settings, cfg.Sweep)
 	if err != nil {
 		return err
@@ -139,88 +130,154 @@ func run(decide DecideFunc, args []string) error {
 	if cfg.Output == "" {
 		cfg.Output = filepath.Join(".local", "agent-experiments", slug(cfg.AgentName), "results.csv")
 	}
-	out, closeOut, err := openOutput(cfg.Output)
-	if err != nil {
-		return err
+	// Select one combination at a time so a wide sweep cannot exhaust memory.
+	combinations := 1
+	for _, key := range axes {
+		width := len(cfg.Sweep[key])
+		if combinations > math.MaxInt/width {
+			return errors.New("too many setting combinations")
+		}
+		combinations *= width
 	}
-	if closeOut != nil {
-		defer closeOut()
+	if combinations > math.MaxInt/cfg.Seeds/len(teams) {
+		return errors.New("too many result rows")
 	}
-	writer := csv.NewWriter(out)
-	fields, err := settingFields(cfg.Settings)
-	if err != nil {
-		return err
-	}
-	header := append([]string{"seed", "agent_name", "agent_copies", "team", "team_copies"}, fields...)
-	header = append(header, "mean_score", "alive", "alive_fraction", "exclusions", "stored_food", "field_food", "governments", "scenario")
-	if err = writer.Write(header); err != nil {
-		return err
-	}
-
-	combinations := cartesian(axes, cfg.Sweep)
-	fmt.Fprintf(os.Stderr, "%s: %d setting combinations × %d seeds × %d teams = %d result rows\n", cfg.AgentName, len(combinations), cfg.Seeds, len(teams), len(combinations)*cfg.Seeds*len(teams))
+	fmt.Fprintf(os.Stderr, "%s: %d setting combinations × %d seeds × %d teams = %d result rows\n", cfg.AgentName, combinations, cfg.Seeds, len(teams), combinations*cfg.Seeds*len(teams))
 	if cfg.Output != "-" {
 		fmt.Fprintf(os.Stderr, "CSV: %s\n", cfg.Output)
 	}
-	for scenarioID, settingOverrides := range combinations {
-		settings, err := withOverrides(cfg.Settings, settingOverrides)
+	return writeOutput(cfg.Output, func(out io.Writer) error {
+		writer := csv.NewWriter(out)
+		fields, err := settingFields(cfg.Settings)
 		if err != nil {
-			return fmt.Errorf("scenario %d: %w", scenarioID+1, err)
+			return err
 		}
-		for i := 0; i < cfg.Seeds; i++ {
-			seed := cfg.FirstSeed + int64(i)
-			world, err := society.New(settings, teams, seed)
+		header := append([]string{"seed", "agent_name", "agent_copies", "team", "team_copies"}, fields...)
+		header = append(header, "mean_score", "alive", "alive_fraction", "exclusions", "stored_food", "field_food", "governments", "scenario")
+		if err := writer.Write(header); err != nil {
+			return err
+		}
+		for scenario := 0; scenario < combinations; scenario++ {
+			overrides := combinationAt(scenario, axes, cfg.Sweep)
+			label := scenarioLabel(overrides)
+			settings, err := withOverrides(cfg.Settings, overrides)
 			if err != nil {
-				return fmt.Errorf("scenario %d, seed %d: %w", scenarioID+1, seed, err)
+				return fmt.Errorf("scenario %d: %w", scenario+1, err)
 			}
-			for _, a := range world.Agents {
-				if a.Team == 0 {
-					world.Deciders[a.ID] = func(v society.Observation) society.Decision { return decide(v) }
+			for i := 0; i < cfg.Seeds; i++ {
+				seed := cfg.FirstSeed + int64(i)
+				world, err := society.New(settings, teams, seed)
+				if err == nil {
+					err = playWorld(world, attach)
 				}
-			}
-			for !world.Done {
-				if err = world.Step(); err != nil {
+				if err != nil {
+					return fmt.Errorf("scenario %d, seed %d: %w", scenario+1, seed, err)
+				}
+				if err := writeWorld(writer, world, cfg, label); err != nil {
 					return err
 				}
-			}
-			snapshot := world.Snapshot()
-			means, exclusions, stored := make([]float64, len(teams)), make([]int, len(teams)), make([]int, len(teams))
-			counts, alive := make([]int, len(teams)), make([]int, len(teams))
-			for _, a := range snapshot.Agents {
-				means[a.Team] += a.Score
-				counts[a.Team]++
-				stored[a.Team] += a.Food
-				exclusions[a.Team] += a.Exclusions
-				if a.Alive {
-					alive[a.Team]++
-				}
-			}
-			scenario := scenarioLabel(settingOverrides)
-			settingValues, err := settingRecord(settings)
-			if err != nil {
-				return err
-			}
-			for team := range teams {
-				if counts[team] > 0 {
-					means[team] /= float64(counts[team])
-				}
-				aliveFraction := float64(alive[team]) / float64(counts[team])
-				record := []string{strconv.FormatInt(seed, 10), cfg.AgentName, strconv.Itoa(cfg.AgentCopies), teams[team].Name, strconv.Itoa(counts[team])}
-				record = append(record, settingValues...)
-				record = append(record, number(means[team]), strconv.Itoa(alive[team]), number(aliveFraction), strconv.Itoa(exclusions[team]), strconv.Itoa(stored[team]), strconv.Itoa(snapshot.Stats.Food), strconv.Itoa(snapshot.Stats.Governments), scenario)
-				if err = writer.Write(record); err != nil {
+				writer.Flush()
+				if err := writer.Error(); err != nil {
 					return err
 				}
+				fmt.Fprintf(os.Stderr, "%s: setting %d/%d, seed %d complete\n", cfg.AgentName, scenario+1, combinations, seed)
 			}
-			writer.Flush()
-			if err = writer.Error(); err != nil {
-				return err
+		}
+		return nil
+	})
+}
+
+func playWorld(world *society.World, attach func(*society.World) (func(), error)) error {
+	closeRuntime, err := attach(world)
+	if err != nil {
+		return err
+	}
+	defer closeRuntime()
+	// Some steps call several decisions. Remember the first failure even if a
+	// later callback would clear the agent's Error field before the step ends.
+	var decisionErr error
+	for id, decide := range world.Deciders {
+		world.Deciders[id] = func(v society.Observation) society.Decision {
+			if decisionErr != nil {
+				return society.Decision{}
 			}
-			fmt.Fprintf(os.Stderr, "%s: setting %d/%d, seed %d complete\n", cfg.AgentName, scenarioID+1, len(combinations), seed)
+			if v.Self.Error != "" {
+				decisionErr = fmt.Errorf("month %d day %d, agent %d: %s", v.Month, v.Day, v.Self.ID, v.Self.Error)
+				return society.Decision{}
+			}
+			action := decide(v)
+			if action.Error != "" {
+				decisionErr = fmt.Errorf("month %d day %d, %s, agent %d: %s", v.Month, v.Day, v.Phase, v.Self.ID, action.Error)
+			}
+			return action
 		}
 	}
-	writer.Flush()
-	return writer.Error()
+	for !world.Done {
+		if err := world.Step(); err != nil {
+			return err
+		}
+		if decisionErr != nil {
+			return decisionErr
+		}
+		for id := range world.Deciders {
+			if message := world.Agents[id].Error; message != "" {
+				return fmt.Errorf("month %d day %d, %s, agent %d: %s", world.Month, world.Day, world.Phase, id, message)
+			}
+		}
+	}
+	return nil
+}
+
+func writeWorld(writer *csv.Writer, world *society.World, cfg Config, scenario string) error {
+	settingValues, err := settingRecord(world.Settings)
+	if err != nil {
+		return err
+	}
+	type totals struct {
+		score                            float64
+		count, alive, exclusions, stored int
+	}
+	teams := make([]totals, len(world.Teams))
+	for _, month := range world.Months {
+		for _, result := range month.Teams {
+			teams[result.Team].score += result.Mean
+			teams[result.Team].exclusions += result.Exclusions
+		}
+	}
+	for _, agent := range world.Agents {
+		t := &teams[agent.Team]
+		t.count++
+		t.stored += agent.Food
+		if agent.Alive {
+			t.alive++
+		}
+	}
+	// Only endpoint field totals are needed. Copying a full replay snapshot
+	// would also duplicate and encode the complete final month's event log.
+	fieldFood, governments := 0, 0
+	for _, plot := range world.Plots {
+		fieldFood += plot.Stock
+		if plot.Government {
+			governments++
+		}
+	}
+	for i, t := range teams {
+		record := []string{
+			strconv.FormatInt(world.Seed, 10), cfg.AgentName, strconv.Itoa(cfg.AgentCopies),
+			world.Teams[i].Name, strconv.Itoa(t.count),
+		}
+		record = append(record, settingValues...)
+		record = append(record,
+			number(t.score/float64(len(world.Months))),
+			strconv.Itoa(t.alive), number(float64(t.alive)/float64(t.count)),
+			strconv.Itoa(t.exclusions), strconv.Itoa(t.stored),
+			strconv.Itoa(fieldFood), strconv.Itoa(governments), scenario,
+		)
+		if err := writer.Write(record); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 type stringFlags []string
@@ -229,21 +286,32 @@ func (f *stringFlags) String() string         { return strings.Join(*f, ";") }
 func (f *stringFlags) Set(value string) error { *f = append(*f, value); return nil }
 
 func configArg(args []string) string {
-	for i, arg := range args {
-		if strings.HasPrefix(arg, "-config=") {
-			return strings.TrimPrefix(arg, "-config=")
+	var path string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			break
 		}
-		if arg == "-config" && i+1 < len(args) {
-			return args[i+1]
+		if strings.HasPrefix(arg, "--") {
+			arg = arg[1:]
+		}
+		if value, ok := strings.CutPrefix(arg, "-config="); ok {
+			path = value
+		} else if arg == "-config" && i+1 < len(args) {
+			i++
+			path = args[i]
 		}
 	}
-	return ""
+	return path
 }
 
 func loadConfig(path string, cfg *Config) error {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return err
+	}
+	if !json.Valid(data) {
+		return errors.New("invalid experiment config JSON")
 	}
 	var raw configFile
 	decoder := json.NewDecoder(bytes.NewReader(data))
@@ -357,6 +425,10 @@ func addSweeps(settings society.Settings, sweeps map[string][]json.RawMessage, f
 }
 
 func splitSweepValues(text string) []string {
+	text = strings.TrimSpace(text)
+	if json.Valid([]byte(text)) && (strings.HasPrefix(text, "[") || strings.HasPrefix(text, "{")) {
+		return []string{text}
+	}
 	if strings.Contains(text, ";") {
 		return strings.Split(text, ";")
 	}
@@ -399,22 +471,34 @@ func numericRange(text string, base json.RawMessage) ([]json.RawMessage, error) 
 			return nil, err
 		}
 	}
-	if step == 0 || (stop-start)*step < 0 {
+	if math.IsNaN(start) || math.IsInf(start, 0) || math.IsNaN(stop) || math.IsInf(stop, 0) || math.IsNaN(step) || math.IsInf(step, 0) {
+		return nil, errors.New("range bounds and step must be finite")
+	}
+	if step == 0 || (start < stop && step < 0) || (start > stop && step > 0) {
 		return nil, fmt.Errorf("range step must point from start toward stop")
 	}
-	out := make([]json.RawMessage, 0)
-	for i := 0; i < 1000; i++ {
+	intervals := (stop - start) / step
+	// Treat the last value as the endpoint if decimal-to-binary rounding put
+	// the computed interval count a few representable values either side.
+	end := math.Round(intervals)
+	if math.Abs(intervals-end) <= 4*(math.Nextafter(intervals, math.Inf(1))-intervals) {
+		intervals = end
+	}
+	if math.IsInf(intervals, 0) || intervals >= 1000 {
+		return nil, errors.New("range exceeds 1000 values")
+	}
+	out := make([]json.RawMessage, int(intervals)+1)
+	previous := start
+	for i := range out {
 		value := start + float64(i)*step
-		if (step > 0 && value > stop+1e-9) || (step < 0 && value < stop-1e-9) {
-			break
+		if i > 0 && float64(i) == intervals {
+			value = stop
 		}
-		out = append(out, json.RawMessage(strconv.FormatFloat(value, 'f', -1, 64)))
-	}
-	if len(out) == 1000 {
-		return nil, fmt.Errorf("range exceeds 1000 values")
-	}
-	if len(out) == 0 {
-		return nil, fmt.Errorf("range has no values")
+		if i > 0 && value == previous {
+			return nil, errors.New("range step is too small to change the value")
+		}
+		out[i] = json.RawMessage(strconv.FormatFloat(value, 'f', -1, 64))
+		previous = value
 	}
 	return out, nil
 }
@@ -460,23 +544,15 @@ func validateSweeps(settings society.Settings, sweeps map[string][]json.RawMessa
 	return keys, nil
 }
 
-func cartesian(keys []string, axes map[string][]json.RawMessage) []map[string]json.RawMessage {
-	rows := []map[string]json.RawMessage{{}}
-	for _, key := range keys {
-		var next []map[string]json.RawMessage
-		for _, row := range rows {
-			for _, value := range axes[key] {
-				clone := make(map[string]json.RawMessage, len(row)+1)
-				for k, v := range row {
-					clone[k] = v
-				}
-				clone[key] = value
-				next = append(next, clone)
-			}
-		}
-		rows = next
+func combinationAt(index int, keys []string, axes map[string][]json.RawMessage) map[string]json.RawMessage {
+	row := make(map[string]json.RawMessage, len(keys))
+	for i := len(keys) - 1; i >= 0; i-- {
+		key := keys[i]
+		values := axes[key]
+		row[key] = values[index%len(values)]
+		index /= len(values)
 	}
-	return rows
+	return row
 }
 
 func withOverrides(settings society.Settings, overrides map[string]json.RawMessage) (society.Settings, error) {
@@ -612,25 +688,43 @@ func normalize(value string) string {
 }
 
 func slug(value string) string {
-	value = normalize(value)
-	if value == "" {
+	var clean strings.Builder
+	for _, r := range strings.ToLower(value) {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			clean.WriteRune(r)
+		}
+	}
+	name := clean.String()
+	if name == "" || !filepath.IsLocal(name) {
 		return "agent"
 	}
-	return value
+	return name
 }
 
 func number(v float64) string { return strconv.FormatFloat(v, 'f', 4, 64) }
 
-func openOutput(path string) (io.Writer, func(), error) {
+// Complete a file in its destination directory, then publish it with one rename.
+// Stdout deliberately streams rows as worlds complete.
+func writeOutput(path string, write func(io.Writer) error) error {
 	if path == "-" {
-		return os.Stdout, nil, nil
+		return write(os.Stdout)
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return nil, nil, err
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
 	}
-	f, err := os.Create(path)
+	f, err := os.CreateTemp(dir, ".results-*.tmp")
 	if err != nil {
-		return nil, nil, err
+		return err
 	}
-	return f, func() { _ = f.Close() }, nil
+	defer os.Remove(f.Name())
+	err = write(f)
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(f.Name(), path)
 }

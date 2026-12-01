@@ -195,7 +195,22 @@ type strategyRecord struct {
 
 type strategyFile [2]string
 
+func (f *strategyFile) UnmarshalJSON(data []byte) error {
+	var pair []string
+	if err := json.Unmarshal(data, &pair); err != nil || len(pair) != 2 {
+		return errors.New("each Go helper must be a [filename, source] pair of strings")
+	}
+	*f = strategyFile{pair[0], pair[1]}
+	return nil
+}
+
 var strategyHelperName = regexp.MustCompile(`^[a-z][a-z0-9_]*\.go$`)
+var windowsDeviceHelper = regexp.MustCompile(`^(con|prn|aux|nul|com[1-9]|lpt[1-9])\.go$`)
+
+func newStrategyRecord(name, source string, files []strategyFile) strategyRecord {
+	slices.SortFunc(files, func(a, b strategyFile) int { return strings.Compare(a[0], b[0]) })
+	return strategyRecord{Name: name, Source: source, Files: files}
+}
 
 func (rec strategyRecord) validate() error {
 	if err := validateSocietySource(rec.Source); err != nil {
@@ -205,7 +220,7 @@ func (rec strategyRecord) validate() error {
 	previous := ""
 	for _, file := range rec.Files {
 		name, source := file[0], file[1]
-		if name <= previous || !strategyHelperName.MatchString(name) ||
+		if name <= previous || !strategyHelperName.MatchString(name) || windowsDeviceHelper.MatchString(name) ||
 			name == "agent.go" || name == "wrapper.go" || strings.HasSuffix(name, "_test.go") {
 			return fmt.Errorf("invalid, duplicate, or unordered Go helper %q", name)
 		}
@@ -371,8 +386,7 @@ func ImportGroupBehaviour(input io.Reader) (any, error) {
 		if in.Builder != nil || in.Policy != "" {
 			return nil, errors.New("choose one behaviour format")
 		}
-		slices.SortFunc(in.Files, func(a, b strategyFile) int { return strings.Compare(a[0], b[0]) })
-		id, err := importGroupStrategy(strategyRecord{Name: in.Name, Source: *in.Source, Files: in.Files})
+		id, err := importGroupStrategy(newStrategyRecord(in.Name, *in.Source, in.Files))
 		if err != nil {
 			return nil, err
 		}
@@ -447,18 +461,20 @@ func strategyAPI(w http.ResponseWriter, r *http.Request, parts []string) {
 		return
 	}
 	in := struct {
-		Name   string `json:"name"`
-		Source string `json:"source"`
+		Name   string         `json:"name"`
+		Source string         `json:"source"`
+		Files  []strategyFile `json:"files"`
 	}{}
 	if e := decodeSociety(w, r, &in); e != nil {
 		apiError(w, 400, e)
 		return
 	}
 	if len(strings.TrimSpace(in.Name)) == 0 || len(in.Name) > 80 {
-		apiError(w, 400, errors.New("give the strategy a name of 1–80 characters"))
+		apiError(w, 400, errors.New("give the strategy a name of 1–80 bytes"))
 		return
 	}
-	rec := strategyRecord{ID: newRunID(), Name: in.Name, Source: in.Source}
+	rec := newStrategyRecord(in.Name, in.Source, in.Files)
+	rec.ID = newRunID()
 	if e := buildSocietyStrategy(rec); e != nil {
 		_ = os.RemoveAll(strategyDir(rec.ID))
 		apiError(w, 400, e)
