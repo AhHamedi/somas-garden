@@ -1,9 +1,10 @@
 //go:build agent
 
 // somas:api=9
-// Dialists v4. Our team's dials are fixed at:
+// Dialists v5. Our team's dials are fixed at:
 // entrepreneurial 0.1, power 0.1, generosity 0.6, restraint 0.4.
 // Re-tuned on the current rules; each dial is the middle of its tied range.
+// v5 adds insured appetite and a last-day feast (see README).
 package main
 
 import "math"
@@ -12,6 +13,10 @@ const (
 	entrepreneurial = 0.1
 	generosity      = 0.6
 	restraint       = 0.4
+	// Insured appetite: once our Trade rep holds enough carrots to rescue a
+	// blighted plot, ordinary residents eat this share of their surplus.
+	appetite  = 0.5
+	insurance = 0.5 // relief fund, as a share of the largest other plot's residents
 )
 
 // chance is a private draw in [0, 1). The salt keeps separate choices
@@ -64,6 +69,15 @@ func Decide(v View) Action {
 		give(v, &a)
 	case "eating":
 		a.Eat = min(need, v.Self.Food)
+		if v.Day == v.Settings.Days {
+			// Last day of the month: stores are cleared at the reset, so eat
+			// everything left. Blight relief has already been sent.
+			a.Eat = v.Self.Food
+		} else if fundReady(v) {
+			// Keep one day's food in reserve and eat part of the rest.
+			extra := int(math.Round(appetite * float64(max(0, v.Self.Food-2*need))))
+			a.Eat = min(v.Self.Food, a.Eat+extra)
+		}
 		a.Think = freeMind(v)
 	}
 	return a
@@ -282,4 +296,30 @@ func repNearlyFull(v View, rep int) bool {
 		}
 	}
 	return false
+}
+
+// fundReady: our plot's Trade rep (not us: its store is the relief fund) last
+// showed a store big enough to rescue the largest other plot from a blight.
+func fundReady(v View) bool {
+	p := v.Plots[v.Self.Plot]
+	rep, ok := p.Roles["trade"]
+	if !ok || rep == v.Self.ID {
+		return false
+	}
+	store := -1
+	for _, e := range v.Actions {
+		if e.Actor == rep {
+			store = e.Food
+		}
+	}
+	if store < 0 {
+		return false
+	}
+	largest := 0
+	for _, o := range v.Plots {
+		if o.ID != p.ID {
+			largest = max(largest, len(o.Residents))
+		}
+	}
+	return float64(store) >= insurance*float64(largest)
 }
