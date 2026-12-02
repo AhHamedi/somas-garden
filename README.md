@@ -58,6 +58,8 @@ Follow the [group submission guide](teams/README.md) to enter your agent. Once t
 
 ## Reproducible experiments
 
+To test your group's Go agent against built-in opponents across several seeds and save the results as CSV, follow the [agent experiment guide](docs/AGENT_EXPERIMENTS.md).
+
 Run the engine with the default teams and save an experiment.
 
 ```sh
