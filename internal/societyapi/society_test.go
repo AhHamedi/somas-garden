@@ -369,6 +369,43 @@ func TestDownloadableStrategyRunsThroughWorker(t *testing.T) {
 	}
 }
 
+func TestImportedStrategyCanDonateToResidents(t *testing.T) {
+	t.Setenv("SOCIETY_DATA_DIR", t.TempDir())
+	binary := "go"
+	if runtime.GOOS == "windows" {
+		binary = "go.exe"
+	}
+	t.Setenv("GO_BINARY", filepath.Join(runtime.GOROOT(), "bin", binary))
+	source := `package main
+
+func Decide(v View) Action {
+	var a Action
+	if v.Phase != "transfers" {
+		return a
+	}
+	for _, id := range v.Plots[v.Self.Plot].Residents {
+		if id != v.Self.ID {
+			a.Donations = append(a.Donations, Offer{To: id, Amount: 1})
+		}
+	}
+	return a
+}
+`
+	rec := strategyRecord{ID: newRunID(), Name: "Sharers", Source: source}
+	if err := buildSocietyStrategy(rec); err != nil {
+		t.Fatal(err)
+	}
+	worker := &strategyWorker{id: rec.ID, budget: time.Second}
+	defer worker.Close()
+	v := society.Observation{Phase: "transfers", Day: 2, Self: society.Agent{ID: 8, Plot: 0, Food: 6}, Settings: society.DefaultSettings(), Plots: []society.PlotView{
+		{ID: 0, Residents: []int{0, 8, 3}},
+	}}
+	want := []society.Offer{{To: 0, Amount: 1}, {To: 3, Amount: 1}}
+	if got := worker.Decide(v); !slices.Equal(got.Donations, want) {
+		t.Fatalf("imported donations = %+v, want %+v", got.Donations, want)
+	}
+}
+
 func TestTwoImportedTeamsSeeEarlierPlacements(t *testing.T) {
 	t.Setenv("SELFORG_ENGINE_SECRET", "test-society-secret")
 	t.Setenv("SOCIETY_DATA_DIR", t.TempDir())
