@@ -171,11 +171,58 @@ func (s *State) noteW(w float64) {
 
 // ---- D1: choose a plot (plan.md §9.1) ----
 
+// Empathic placement (audit Round 20): each plot is scored by the Decision
+// function, k·f_self + e·(the change our arrival makes to each resident's month),
+// both from the month model gModel. A plot with room gives a change near 0; one
+// we would tip past what its field can feed raises every resident's chance of
+// exclusion, weighted by P_excl for others. Sun enters only through the
+// expected mind regrowth over the month, which reverts quickly to the mean.
 func (s *State) doPlacement() int {
 	v, st, par := s.V, s.V.Settings, s.Par
 	n := len(v.Plots)
-	// Expected sustainable yield per head once everyone has chosen (changes.md):
-	// population ≈ total capacity ÷ capacity per agent, the rest spread evenly.
+	crowd := s.expectedCrowd()
+	pop := 0.0
+	for i := range v.Plots {
+		pop += crowd[i]
+	}
+	drem := float64(st.Days - v.Day + 1)
+	food, body := float64(v.Self.Food), v.Self.Body
+	// No roles exist yet: a neutral prior on the Trade holder, and relief paid in
+	// at the assumed rate by everyone on the other plots.
+	tq := 0.5
+	scores := make([]float64, n)
+	for i, p := range v.Plots {
+		m := crowd[i] // expected final crowd without us
+		k := float64(len(p.Residents))
+		gr := m - k // later arrivals, of unknown greed
+		for _, id := range p.Residents {
+			gr += s.gFood(id)
+		}
+		rate := s.C.P.Universal * par.InsPrior * math.Max(0, pop-m)
+		regen := s.expRegen(p.Regeneration, drem)
+		S, capf := s.stockOf(i), float64(p.Capacity)
+		f := func(nn, greed, pe, gf, gm float64) float64 {
+			cf, cm, short := s.gModel(S, capf, nn, drem, food, body, regen, tq, 0, rate, greed, -1, 0)
+			return gf*cf + gm*cm - pe*short
+		}
+		with := (gr + 1) / (m + 1) // we take the fair share
+		self := f(m+1, with, par.PExclSelf, s.gFood(s.Self), s.gMind(s.Self))
+		harm := 0.0
+		if m >= 0.5 {
+			without := gr / m
+			harm = f(m+1, with, par.PExclOthers, 1, 1) - f(m, without, par.PExclOthers, 1, 1)
+		}
+		scores[i] = s.cAgent(s.Self, self) + s.C.P.Empathy*harm
+	}
+	return s.pick(scores, par.TauPlace)
+}
+
+// expectedCrowd is each plot's expected final population, not counting us:
+// those already there plus later arrivals. Arrivals go where plots of that
+// weather have filled in past months (noteCrowd), by the room left below that
+// level; with no history, in proportion to capacity.
+func (s *State) expectedCrowd() []float64 {
+	v, st := s.V, s.V.Settings
 	totCap, placed := 0.0, 0.0
 	for _, p := range v.Plots {
 		totCap += float64(p.Capacity)
@@ -183,48 +230,75 @@ func (s *State) doPlacement() int {
 	}
 	pop := totCap / math.Max(1, float64(st.CapacityPerAgent))
 	rest := math.Max(0, pop-placed-1)
-	g := float64(st.DailyGrowthPercent) / 100
-	need := math.Max(1, float64(st.DailyFood))
-	// Carrying capacity (changes.md): a field of stock S feeds g·S/((1+g)·need)
-	// residents indefinitely. The expected final crowd is those already there,
-	// us, and later arrivals spread in proportion to capacity. A plot that can't
-	// feed its crowd starves some of them, whoever they are, so we only join an
-	// over-full plot when every plot is over-full, choosing the least over-full.
-	scores := make([]float64, n)
-	feasible := false
-	fedOf := make([]float64, n)
+	room := make([]float64, len(v.Plots))
+	sum := 0.0
 	for i, p := range v.Plots {
-		final := float64(len(p.Residents)) + 1 + rest*float64(p.Capacity)/math.Max(1, totCap)
-		carry := g * s.stockOf(i) / ((1 + g) * need)
-		fedOf[i] = clamp(carry/final, 0, 1)
-		feasible = feasible || final <= carry*(1+par.PlaceSlack)
+		d := pop / math.Max(1, totCap)
+		if w := p.Weather; w >= 0 && w < 3 && s.C.DensC[w] > 0 {
+			d = s.C.Dens[w]
+		}
+		room[i] = math.Max(0, d*float64(p.Capacity)-float64(len(p.Residents)))
+		sum += room[i]
 	}
+	out := make([]float64, len(v.Plots))
 	for i, p := range v.Plots {
-		final := float64(len(p.Residents)) + 1 + rest*float64(p.Capacity)/math.Max(1, totCap)
-		carry := g * s.stockOf(i) / ((1 + g) * need)
-		if feasible && final > carry*(1+par.PlaceSlack) {
-			scores[i] = math.Inf(-1)
+		share := float64(p.Capacity) / math.Max(1, totCap)
+		if sum > 0 {
+			share = room[i] / sum
+		}
+		out[i] = float64(len(p.Residents)) + rest*share
+	}
+	return out
+}
+
+// expRegen is the mean mind regrowth per day over the next d days on a plot
+// whose weather now gives r. Each day the weather stays with probability P,
+// otherwise moves to one of the other two, so r reverts to the mean at rate
+// rho = (3P − 1)/2 a day.
+func (s *State) expRegen(r, d float64) float64 {
+	st := s.V.Settings
+	if len(st.WeatherRates) == 0 || d <= 0 {
+		return r
+	}
+	mean := 0.0
+	for _, x := range st.WeatherRates {
+		mean += x
+	}
+	mean /= float64(len(st.WeatherRates))
+	rho := (3*st.WeatherPersistence - 1) / 2
+	if math.Abs(1-rho) < 1e-9 {
+		return r
+	}
+	return mean + (r-mean)*rho*(1-math.Pow(rho, d))/((1-rho)*d)
+}
+
+// noteCrowd records, once a month after everyone has settled, how full plots
+// of each weather ended up (residents per unit of capacity).
+func (s *State) noteCrowd() {
+	v := s.V
+	if v.Day != 1 || v.Phase == "placement" || s.C.DensD == v.AbsoluteDay {
+		return
+	}
+	s.C.DensD = v.AbsoluteDay
+	var res, cap [3]float64
+	for _, p := range v.Plots {
+		if w := p.Weather; w >= 0 && w < 3 {
+			res[w] += float64(len(p.Residents))
+			cap[w] += float64(p.Capacity)
+		}
+	}
+	for w := range 3 {
+		if cap[w] == 0 {
 			continue
 		}
-		if !feasible {
-			scores[i] = fedOf[i]
-			continue
+		d := res[w] / cap[w]
+		if s.C.DensC[w] == 0 {
+			s.C.Dens[w] = d
+		} else {
+			s.C.Dens[w] = ema(s.C.Dens[w], d, 0.5)
 		}
-		y := g * s.stockOf(i) / ((1 + g) * final)
-		spare := clamp((y-need)/need, 0, 0.5)
-		sc := par.WSun*p.Regeneration/math.Max(1, st.MindCapacity) + par.WFood*spare
-		if k := float64(len(p.Residents)); k > 0 {
-			var c, m, gr float64
-			for _, id := range p.Residents {
-				c += s.cs(id)
-				m += s.compat(id)
-				gr += s.gFood(id) / 3
-			}
-			sc += (par.WSoc*(c/k-0.5) + par.WSim*(m/k-0.5) - par.WGreed*(gr/k-1.0/3)) * 0.5
-		}
-		scores[i] = sc
+		s.C.DensC[w]++
 	}
-	return s.pick(scores, par.TauPlace)
 }
 
 // ---- D2: rank the harvest queue (plan.md §9.2) ----

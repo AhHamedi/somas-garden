@@ -26,6 +26,7 @@ func Decide(v View) Action {
 	s.ingest()
 	s.holdTrust()
 	s.observePlots()
+	s.noteCrowd()
 	a := Action{}
 	onPlot := s.mp() >= 0 && v.Self.Alive
 	var l *look

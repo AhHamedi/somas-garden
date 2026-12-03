@@ -117,6 +117,11 @@ type Core struct {
 	Log   [][5]float32 `json:"lg,omitempty"` // daily: day, empathy, sympathy, w_root, mean CS
 	WSum  float64      `json:"ws,omitempty"` // today's sum of w_root
 	WN    float64      `json:"wn,omitempty"`
+	// Crowd history for placement (audit Round 20): EMA of residents per unit of
+	// capacity on plots of each weather, once everyone has settled.
+	Dens  [3]float64 `json:"dns,omitempty"`
+	DensC [3]float64 `json:"dnc,omitempty"` // months observed, per weather
+	DensD int        `json:"dnd,omitempty"` // absolute day of the last observation
 	// Instrumentation per phase code (0–6).
 	Ins [7][4]float64 `json:"is"` // decisions, Σ w_root, decisions with w_root > 0.05, choices memory changed
 	Acc [7][8]float64 `json:"ac"` // n, Σact, Σact², Σ(model−act)², Σ(mem−act)², Σ(naive−act)², Σ(blend−act)², Σ w
