@@ -29,6 +29,7 @@ import {
   scoreHelp,
   agentDay,
   eventText,
+  transferLedger,
 } from "/game/model.js";
 import { $, icon, setHTML, avatar, meter, chip } from "/game/dom.js";
 import { statuteBook } from "/game/statute-book.js";
@@ -349,6 +350,7 @@ function tabsFor(app, p, sum) {
     ["residents", "Residents", sum.population],
     ["assembly", "Assembly", motions.length],
     ["activity", "Today", ""],
+    ["transfers", "Transfers", ""],
   ];
   return list
     .map(
@@ -389,6 +391,7 @@ function renderPlot(app, el, p) {
   if (app.tab === "residents") body = residentsView(app, ix.residents.get(p.id) || []);
   if (app.tab === "assembly") body = assemblyView(app, p);
   if (app.tab === "activity") body = activityView(app, p.id);
+  if (app.tab === "transfers") body = transfersView(app, p);
   inspectorShell(app, el, head, tabsFor(app, p, sum), body);
 }
 
@@ -411,7 +414,7 @@ function localStory(app, plotId) {
     }
     case "harvest_order":
       return p?.harvestOrder?.length
-        ? `${plural(p.harvestOrder.length, "resident")} in today's harvest queue.`
+        ? `${plural(p.harvestOrder.length, "resident")} in today's harvest queue. First up ${agentName(ix, p.harvestOrder[0])}.`
         : "The field has no harvest queue.";
     case "harvest": {
       const n = count("harvest");
@@ -499,6 +502,12 @@ function plotOverview(app, p, sum) {
   const motions = (s.proposals || []).filter(
     (q) => q.plot === p.id && (q.created === s.absoluteDay || q.closes === s.absoluteDay),
   );
+  const queue = (p.harvestOrder || [])
+    .map(
+      (id, i) =>
+        `<li><span class="q-rank">${i + 1}</span><button class="link" data-agent="${id}">${esc(agentName(ix, id))}</button></li>`,
+    )
+    .join("");
   const vitals = `<div class="vit-grid">
       <div class="vit food"><span class="vit-label">${icon("carrot")}Field</span><span class="vit-value">${fmt(p.stock)}<small>/ ${fmt(p.capacity)}</small></span>${meter(sum.fieldShare)}</div>
       <div class="vit"><span class="vit-label">${icon("gift")}Trade store</span><span class="vit-value">${p.roles?.trade != null ? fmt(ix.agents.get(p.roles.trade)?.food) : "Vacant"}<small>${p.roles?.trade != null ? esc(agentName(ix, p.roles.trade)) : ""}</small></span></div>
@@ -546,7 +555,7 @@ function plotOverview(app, p, sum) {
             `<p class="note">${esc(foundingRequirement(s, sum.population))}</p>`,
           )
     }
-    ${p.harvestOrder?.length ? section(app, "harvestQueue", "Harvest order", `<details><summary>${plural(p.harvestOrder.length, "resident")} · first up ${esc(agentName(ix, p.harvestOrder[0]))}</summary><ol>${p.harvestOrder.map((id) => `<li><button class="link" data-agent="${id}">${esc(agentName(ix, id))}</button></li>`).join("")}</ol></details>`) : ""}
+    ${queue ? section(app, "harvestQueue", "Harvest order", `<ol class="queue-list">${queue}</ol>`) : ""}
     ${motions.length ? section(app, "motions", "Motions today", motions.map((q) => motionCard(app, q)).join(""), `<button class="link" data-tab="assembly">Open</button>`) : ""}
     </div>`;
 }
@@ -584,6 +593,20 @@ function assemblyView(app, p) {
 
 const PHASE_NAME = Object.fromEntries(PHASES.map((p) => [p.id, p.name]));
 
+// Events that read better one per line: transfers and sanctions name a
+// counterparty, while queues and breaches need the residents involved.
+const EVENT_LINES = new Set([
+  "gift",
+  "donation",
+  "resident_donation",
+  "received",
+  "justice_order",
+  "sanction_applied",
+  "order_rejected",
+  "harvest_order",
+  "ration_breach",
+]);
+
 function activityView(app, plotId) {
   const frames = app.dayFrames || [];
   if (!frames.length) return `<p class="note">Loading today's record…</p>`;
@@ -614,6 +637,17 @@ function activityView(app, plotId) {
         );
         continue;
       }
+      if (EVENT_LINES.has(kind)) {
+        for (const e of list) {
+          // A same-plot donation already reads as the sender's outgoing line.
+          if (e.kind === "received" && ix.agents.get(e.target)?.plot === plotId) continue;
+          const bad = e.kind === "order_rejected" || e.kind === "ration_breach";
+          lines.push(
+            `<li><span class="ph">${esc(PHASE_NAME[f.phase] || f.phase)}</span><span class="${bad ? "fail" : ""}">${esc(eventText(e, ix))}</span></li>`,
+          );
+        }
+        continue;
+      }
       const amount = list.reduce((t, e) => t + (e.amount || 0), 0);
       // One resident can appear several times, e.g. when it donates to several neighbours.
       const names = [
@@ -628,11 +662,6 @@ function activityView(app, plotId) {
           eat: `${plural(list.length, "resident")} ate ${plural(amount, "carrot")}`,
           think: `${plural(list.length, "resident")} thought with ${fmt(amount)} mind`,
           excluded: `${who} excluded`,
-          received: `${who} received ${plural(amount, "carrot")}`,
-          donation: `${plural(amount, "carrot")} donated to Trade`,
-          resident_donation: `${who} gave ${plural(amount, "carrot")} to neighbours`,
-          gift: `${plural(amount, "carrot")} gifted by Trade`,
-          harvest_order: list[0].message,
           blight: list[0].message,
           bumper: list[0].message,
           plot_failed: list[0].message,
@@ -646,9 +675,6 @@ function activityView(app, plotId) {
             .slice(0, 3)
             .join("; "),
           growth: `${fmt(amount)} carrots grew`,
-          ration_breach: `${who} broke the quota`,
-          justice_order: list.map((e) => e.message).join(". "),
-          sanction_applied: list.map((e) => e.message).join(". "),
           activated: list
             .map((e) => e.message)
             .slice(0, 3)
@@ -669,6 +695,72 @@ function activityView(app, plotId) {
   return rows.length
     ? `<ul class="timeline-list">${rows.join("")}</ul>`
     : `<p class="note">Nothing yet</p>`;
+}
+
+function transferKind(row) {
+  if (row.kind === "resident_donation") return "resident gift";
+  if (row.kind === "donation") return "to Trade";
+  return row.fromPlot === row.toPlot ? "Trade gift" : "between plots";
+}
+
+function transfersView(app, p) {
+  const ix = app.ix;
+  if (!app.transferEvents) return `<p class="note">Loading donation records…</p>`;
+  const ledger = transferLedger(app.transferEvents, ix);
+  const stat = ledger.plots.get(p.id) || {
+    peer: 0,
+    toTrade: 0,
+    giftsSent: 0,
+    giftsReceived: 0,
+    out: 0,
+    in: 0,
+  };
+  const net = stat.in - stat.out;
+  const all = [...ledger.plots.values()];
+  const flows = [...ledger.flows.values()].sort((a, b) => b.amount - a.amount);
+  const rows = ledger.rows.filter((r) => r.fromPlot === p.id || r.toPlot === p.id);
+  const shown = rows.slice(-80).reverse();
+  const summary = `<dl class="kv">
+    <div><dt>Resident to resident</dt><dd>${plural(stat.peer, "carrot")}</dd></div>
+    <div><dt>Residents to Trade</dt><dd>${plural(stat.toTrade, "carrot")}</dd></div>
+    <div><dt>Trade gifts sent</dt><dd>${plural(stat.giftsSent, "carrot")}</dd></div>
+    <div><dt>Trade gifts received</dt><dd>${plural(stat.giftsReceived, "carrot")}</dd></div>
+    <div><dt>Sent to other plots</dt><dd>${plural(stat.out, "carrot")}</dd></div>
+    <div><dt>Received from other plots</dt><dd>${plural(stat.in, "carrot")}</dd></div>
+    <div><dt>Net between plots</dt><dd>${net > 0 ? "+" : ""}${fmt(net)} carrots</dd></div>
+  </dl>`;
+  const allPlots = all.length
+    ? `<div class="rtable-wrap"><table class="table"><thead><tr><th>Plot</th><th>Resident gifts</th><th>To Trade</th><th>Gifts sent</th><th>Sent out</th><th>Received in</th><th>Net</th></tr></thead><tbody>${all
+        .map((st) => {
+          const n = st.in - st.out;
+          return `<tr><td>${esc(plotName(ix, st.id))}</td><td>${fmt(st.peer)}</td><td>${fmt(st.toTrade)}</td><td>${fmt(st.giftsSent)}</td><td>${fmt(st.out)}</td><td>${fmt(st.in)}</td><td>${n > 0 ? "+" : ""}${fmt(n)}</td></tr>`;
+        })
+        .join("")}</tbody></table></div>`
+    : `<p class="note">No plots</p>`;
+  const between = flows.length
+    ? `<div class="rtable-wrap"><table class="table"><thead><tr><th>From</th><th>To</th><th>Carrots</th><th>Gifts</th></tr></thead><tbody>${flows
+        .map(
+          (f) =>
+            `<tr><td>${esc(plotName(ix, f.from))}</td><td>${esc(plotName(ix, f.to))}</td><td>${fmt(f.amount)}</td><td>${fmt(f.count)}</td></tr>`,
+        )
+        .join("")}</tbody></table></div>`
+    : `<p class="note">No gifts between plots this month.</p>`;
+  const records = shown.length
+    ? `<ul class="timeline-list">${shown
+        .map(
+          (r) =>
+            `<li><span class="ph">Day ${r.day}</span><span><b>${esc(agentName(ix, r.from))}</b> → <b>${esc(agentName(ix, r.to))}</b> · ${plural(r.amount, "carrot")} <small>${transferKind(r)}</small></span></li>`,
+        )
+        .join(
+          "",
+        )}</ul>${rows.length > shown.length ? `<p class="note">Showing the latest ${shown.length} of ${fmt(rows.length)} records.</p>` : ""}`
+    : `<p class="note">No donations or gifts involving this plot this month.</p>`;
+  return [
+    section(app, "transferSummary", "This plot", summary),
+    section(app, "transferPlots", "All plots", allPlots),
+    section(app, "transferBetween", "Between plots", between),
+    section(app, "transferRecords", "Records", records),
+  ].join("");
 }
 
 function residentsView(app, residents) {
@@ -741,6 +833,9 @@ function renderAgent(app, el) {
   const votes = (s.proposals || []).filter(
     (q) => q.closes === s.absoluteDay && q.votes?.[a.id],
   );
+  const transferStats = app.transferEvents
+    ? transferLedger(app.transferEvents, ix).agents.get(a.id)
+    : null;
   const body = `
     <div class="stat-rows">
       <div class="stat-row"><span class="lbl">${icon("body")}Body</span>${meter(a.body / (set.bodyCapacity || 2), "body")}<span class="val">${fmt(a.body, 1)} <small>/ ${fmt(set.bodyCapacity)}</small></span></div>
@@ -757,6 +852,34 @@ function renderAgent(app, el) {
       <div><dt>Thought</dt><dd>${fmt(a.thought, 1)}</dd></div><div><dt>Politics</dt><dd>${fmt(a.politicalMind, 1)}</dd></div>
       <div><dt>Active days</dt><dd>${fmt(a.activeDays)}</dd></div><div><dt>Exclusions</dt><dd>${fmt(a.exclusions ?? a.deaths)}</dd></div>
     </dl></div></div>
+    ${agentDonations(app, ix, transferStats)}
     ${a.error ? `<div class="section"><p class="note fail">${esc(a.error)}</p></div>` : ""}`;
   inspectorShell(app, el, head, "", body);
+}
+
+function agentDonations(app, ix, stats) {
+  let body;
+  if (!app.transferEvents) body = `<p class="note">Loading…</p>`;
+  else if (!stats)
+    body = `<p class="note">No donations given or received this month.</p>`;
+  else {
+    const given = [...stats.given.values()].sort((a, b) => b.amount - a.amount);
+    const got = [...stats.received.values()].sort((a, b) => b.amount - a.amount);
+    const list = (items, verb, prep) =>
+      items.length
+        ? `<ul class="timeline-list">${items
+            .map(
+              (x) =>
+                `<li><span class="ph">${esc(plotName(ix, x.plot))}</span><span>${verb} ${plural(x.amount, "carrot")} ${prep} ${esc(agentName(ix, x.id))}</span></li>`,
+            )
+            .join("")}</ul>`
+        : `<p class="note">None</p>`;
+    body = `<dl class="kv">
+      <div><dt>Given</dt><dd>${plural(stats.givenTotal, "carrot")}</dd></div>
+      <div><dt>Received</dt><dd>${plural(stats.receivedTotal, "carrot")}</dd></div>
+    </dl>
+    <div class="section-head"><h3>Gave to</h3></div>${list(given, "Gave", "to")}
+    <div class="section-head"><h3>Received from</h3></div>${list(got, "Received", "from")}`;
+  }
+  return section(app, "agentDonations", "Donations this month", body);
 }

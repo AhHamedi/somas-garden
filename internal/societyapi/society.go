@@ -424,7 +424,7 @@ func SocietyHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if len(parts) == 3 && parts[2] == "events" && r.Method == "GET" {
-		start := 0
+		start, end := 0, len(s.Frames)
 		if q := r.URL.Query().Get("afterFrame"); q != "" {
 			if n, e := strconv.Atoi(q); e == nil {
 				start = n + 1
@@ -432,6 +432,11 @@ func SocietyHandler(w http.ResponseWriter, r *http.Request) {
 		}
 		if start < 0 {
 			start = 0
+		}
+		if q := r.URL.Query().Get("untilFrame"); q != "" {
+			if n, e := strconv.Atoi(q); e == nil && n >= 0 {
+				end = min(end, n+1)
+			}
 		}
 		events := []society.Event{}
 		plot, actor := -2, -2
@@ -441,7 +446,13 @@ func SocietyHandler(w http.ResponseWriter, r *http.Request) {
 		if q := r.URL.Query().Get("actor"); q != "" {
 			actor, _ = strconv.Atoi(q)
 		}
-		for i := start; i < len(s.Frames); i++ {
+		kinds := map[string]bool{}
+		for _, k := range strings.Split(r.URL.Query().Get("kinds"), ",") {
+			if k = strings.TrimSpace(k); k != "" {
+				kinds[k] = true
+			}
+		}
+		for i := start; i < end; i++ {
 			b, e := readFrame(s.ID, i)
 			if e != nil {
 				continue
@@ -453,6 +464,9 @@ func SocietyHandler(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			for _, event := range f.Events {
+				if len(kinds) > 0 && !kinds[event.Kind] {
+					continue
+				}
 				if (plot == -2 || event.Plot == plot) && (actor == -2 || event.Actor == actor) {
 					events = append(events, event)
 				}

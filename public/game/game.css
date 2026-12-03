@@ -1038,6 +1038,32 @@ body.inspecting .ticker {
   display: grid;
   gap: 4px;
 }
+.queue-list {
+  display: grid;
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  max-height: 220px;
+  overflow: auto;
+}
+.queue-list li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 6px;
+  border-radius: 8px;
+}
+.queue-list li:hover {
+  background: var(--raised);
+}
+.queue-list .q-rank {
+  width: 22px;
+  flex: none;
+  text-align: right;
+  color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
+}
 .person {
   display: grid;
   grid-template-columns: 30px 1fr auto;
