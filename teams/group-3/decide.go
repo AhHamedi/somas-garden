@@ -239,31 +239,50 @@ func (s *State) doRanking(l *look, x []float32) ([]int, int) {
 	// Empathy-based queue (changes.md): for each resident B, how much does B's
 	// welfare depend on going early? Delta_B = f_B(first) - f_B(last), from the
 	// rules model (understanding B's situation: food and body are observed).
-	// Priority weighs it by how much we care: k for us, e/(N-1) through c_B for
-	// each other resident (compassion). The ballot is the residents by priority.
-	pri := map[int]float64{}
+	// The other residents are ranked by it, most in need first.
+	//
+	// Our own place is a decision, not "first when hungry" (audit Round 19):
+	// the other residents are ordered by Delta_B, then we try our place at
+	// several positions in that order and keep the one with the best Decision
+	// k·f_self + e·mean c_B(f_B). Going earlier only wins when it secures us more
+	// than it costs the residents we push back; among equally good places we
+	// take the latest, leaving the earlier ones to others.
+	ballot := append([]int(nil), q...)
 	if s.contested() {
-		others := math.Max(1, float64(len(res)-1))
+		pri := map[int]float64{}
 		for _, b := range res {
+			if b == s.Self {
+				continue
+			}
 			oF, oL := s.baseOpts(), s.baseOpts()
 			oF.queue, oL.queue = moveTo(q, b, 0), moveTo(q, b, len(q))
 			mF, mL := s.simulate(oF), s.simulate(oL)
 			for i, id := range mF.ids {
-				if id != b {
-					continue
+				if id == b {
+					pri[b] = mF.v[i] - mL.v[i]
 				}
-				d := s.cAgent(id, mF.v[i]) - s.cAgent(id, mL.v[i])
-				if id != s.Self {
-					d *= s.C.P.Empathy / others
-				}
-				pri[b] = d
 			}
 		}
+		var others []int
+		for _, id := range q {
+			if id != s.Self {
+				others = append(others, id)
+			}
+		}
+		sort.SliceStable(others, func(a, b int) bool { return pri[others[a]] > pri[others[b]] })
+		bestP, bestD := len(others), math.Inf(-1)
+		for _, p := range rankPositions(len(others)) {
+			o := s.baseOpts()
+			o.queue = slices.Insert(append([]int(nil), others...), p, s.Self)
+			m := s.simulate(o)
+			d := s.decision(evalRes{ids: m.ids, f: m.v})
+			// Later positions win ties (within a small tolerance).
+			if d > bestD+1e-6*math.Max(1, math.Abs(bestD)) || (p > bestP && d >= bestD-1e-6*math.Max(1, math.Abs(bestD))) {
+				bestP, bestD = p, d
+			}
+		}
+		ballot = slices.Insert(others, bestP, s.Self)
 	}
-	// Highest priority first; ties (including an uncontested field, where every
-	// Delta is 0) keep the plot's existing order.
-	ballot := append([]int(nil), q...)
-	sort.SliceStable(ballot, func(a, b int) bool { return pri[ballot[a]] > pri[ballot[b]] })
 	s.noteW(0)
 	s.note(0, false)
 	// Today's predictions for the empathy measure (plan.md section 8.3).
@@ -273,6 +292,24 @@ func (s *State) doRanking(l *look, x []float32) ([]int, int) {
 		r.Pred, r.HasP = base.gain[i], true
 	}
 	return ballot, ballot[len(ballot)-1]
+}
+
+// rankPositions is where we try our own place among n other residents: every
+// place for a small plot, otherwise the first few and then evenly spaced, at most
+// 9 positions (bounds the decision time at class scale).
+func rankPositions(n int) []int {
+	if n <= 8 {
+		ps := make([]int, n+1)
+		for i := range ps {
+			ps[i] = i
+		}
+		return ps
+	}
+	ps := []int{0, 1, 2, 3}
+	for _, f := range []float64{0.2, 0.35, 0.5, 0.75, 1} {
+		ps = append(ps, int(math.Round(f*float64(n))))
+	}
+	return ps
 }
 
 // contested reports whether the field can't satisfy every predicted request
