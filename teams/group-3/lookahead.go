@@ -105,9 +105,13 @@ func (s *State) newLook() *look {
 func (l *look) retrieve(ph int, x []float32, k int) []hit {
 	s, par := l.s, l.s.Par
 	z := s.zFor(ph, l.z)
+	// Only memories from about the same point in the month (changes.md): a
+	// memory's return runs to month end, so day-3 and day-25 states are not
+	// comparable however similar the rest of the state is.
+	days := float64(max(1, s.V.Settings.Days))
 	var hs []hit
 	for i, e := range s.bank() {
-		if e.Ph == ph {
+		if e.Ph == ph && len(e.X) > 1 && len(x) > 1 && math.Abs(float64(e.X[1]-x[1]))*days <= par.DayWin+0.5 {
 			hs = append(hs, hit{i: i, sim: s.simState(x, e.X, z)})
 		}
 	}
@@ -167,9 +171,11 @@ func (l *look) value(i, d int) [4]float64 {
 			out = [4]float64{float64(e.G[0]), float64(e.G[1]), float64(e.G[2]), float64(e.G[3])}
 		} else {
 			a := e.Aux
-			rp := float64(a[axTrade]) * s.Par.ReliefProb * 0.5
-			f, m, _ := s.gModel(float64(a[axS]), float64(a[axCap]), float64(a[axN]), float64(a[axDrem]), float64(a[axFood]), float64(a[axBody]), float64(a[axRegen]), rp)
-			af, am, _ := s.gModel(float64(a[axS]), float64(a[axCap]), float64(a[axN]), float64(a[axDrem]), float64(a[axAvgFood]), float64(a[axAvgBody]), float64(a[axRegen]), rp)
+			// No pool information is stored with a memory: assume half the relief
+			// a plot needs is available (as before the relief-pool model).
+			tq, nn := float64(a[axTrade]), float64(a[axN])
+			f, m, _ := s.gModel(float64(a[axS]), float64(a[axCap]), nn, float64(a[axDrem]), float64(a[axFood]), float64(a[axBody]), float64(a[axRegen]), tq, 0.5*nn, 0, 1, -1, 0)
+			af, am, _ := s.gModel(float64(a[axS]), float64(a[axCap]), nn, float64(a[axDrem]), float64(a[axAvgFood]), float64(a[axAvgBody]), float64(a[axRegen]), tq, 0.5*nn, 0, 1, -1, 0)
 			out = [4]float64{f, m, af, am}
 		}
 	}
@@ -190,26 +196,49 @@ func (l *look) fmem(ph int, x, a []float32) ([4]float64, float64) {
 	if len(l.root) == 0 {
 		return out, 0
 	}
+	days := float64(max(1, l.s.V.Settings.Days))
+	dNow := float64(x[1]) * days
 	u := make([]float64, len(l.root))
-	tot, mass := 0.0, 0.0
+	tot, ptot, mass, nA := 0.0, 0.0, 0.0, 0.0
 	for k, h := range l.root {
 		u[k] = h.p
 		if par.MemMode == "local" && a != nil {
 			d := 1 - simAction(a, l.s.Bank[h.i].A)
-			u[k] *= math.Exp(-d * d / (2 * par.HA * par.HA))
+			kern := math.Exp(-d * d / (2 * par.HA * par.HA))
+			u[k] *= kern
+			nA += kern
 		}
 		tot += u[k]
+		ptot += h.p
 		if k < l.gamma {
 			mass += math.Max(0, h.sim) * float64(l.s.Bank[h.i].W)
 		}
 	}
-	if tot <= 0 {
+	if ptot <= 0 {
 		return out, 0
+	}
+	// Shrinkage (changes.md): the action-local mean rests on the nA memories
+	// that took a similar action; with few of them it is mostly noise, so it
+	// is blended towards the state-only mean, which is the same for every
+	// candidate action and cancels when candidates are compared.
+	lam := 1.0
+	if par.MemMode == "local" && a != nil {
+		lam = nA / (nA + par.NA)
+	}
+	if tot <= 0 {
+		lam = 0
 	}
 	for k, h := range l.root {
 		c := l.value(h.i, 1)
+		// Rescale the memory's return to our remaining days.
+		dI := float64(l.s.Bank[h.i].X[1]) * days
+		r := (dNow + 1) / (dI + 1)
+		wk := (1 - lam) * h.p / ptot
+		if lam > 0 {
+			wk += lam * u[k] / tot
+		}
 		for j := range out {
-			out[j] += u[k] / tot * c[j]
+			out[j] += wk * r * c[j]
 		}
 	}
 	return out, mass / (mass + par.Kappa)

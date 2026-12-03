@@ -24,6 +24,7 @@ func Decide(v View) Action {
 		s.C.P = drawPersonality(v.RandomSeed)
 	}
 	s.ingest()
+	s.holdTrust()
 	s.observePlots()
 	a := Action{}
 	onPlot := s.mp() >= 0 && v.Self.Alive

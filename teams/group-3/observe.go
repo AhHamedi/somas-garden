@@ -83,6 +83,13 @@ func (s *State) ingest() {
 			}
 			n := e.Amount
 			to := s.rec(e.Target)
+			// Donations to us as Trade holder are held in trust; our gifts draw on it.
+			if e.Kind == "donation" && e.Target == s.Self {
+				s.C.Me.Pool += n
+			}
+			if e.Kind == "gift" && e.Actor == s.Self {
+				s.C.Me.Pool = math.Max(0, s.C.Me.Pool-n)
+			}
 			r.Out += n
 			to.In += n
 			r.DonD += n
@@ -96,6 +103,9 @@ func (s *State) ingest() {
 				}
 			} else {
 				s.plotRec(e.Plot).DDay += n
+				if e.Kind == "donation" {
+					s.plotRec(e.Plot).TDon += n
+				}
 			}
 			if e.Actor == s.Self {
 				to.GTd += n
@@ -240,6 +250,8 @@ func (s *State) closeDay() {
 		pr.TDel = ema(pr.TDel, pr.TDay, lamS)
 		pr.Inter = ema(pr.Inter, pr.IDay/n, lamS)
 		pr.Breach = ema(pr.Breach, pr.BDay/n, lamS)
+		pr.DonE = ema(pr.DonE, pr.TDon, lamS)
+		pr.TDon = 0
 		pr.Mot = ema(pr.Mot, motToday[p.ID]/n, lamS)
 		pr.TDay, pr.IDay, pr.BDay, pr.DDay = 0, 0, 0, 0
 	}
@@ -416,4 +428,57 @@ func (s *State) others() []int {
 		}
 	}
 	return out
+}
+
+// ---- Relief pool (changes.md) ----
+
+// reserveOther is the food held by other plots' Trade holders: the pool that
+// could relieve a blight on our plot.
+func (s *State) reserveOther() float64 {
+	t := 0.0
+	for _, p := range s.V.Plots {
+		if h := s.role(p.ID, "trade"); p.ID != s.mp() && h >= 0 && h != s.Self {
+			t += s.rec(h).Food
+		}
+	}
+	return t
+}
+
+// poolRateObs is the observed daily flow of donations into other plots' Trade holders.
+func (s *State) poolRateObs() float64 {
+	t := 0.0
+	for _, p := range s.V.Plots {
+		if p.ID != s.mp() && p.ID < len(s.C.Pl) {
+			t += s.C.Pl[p.ID].DonE
+		}
+	}
+	return t
+}
+
+// assumedPoolRate is the pool's growth if residents elsewhere each paid InsPrior
+// a day, as an institution would let them: used to value founding and Trade.
+func (s *State) assumedPoolRate() float64 {
+	return math.Max(s.poolRateObs(), s.C.P.Universal*s.Par.InsPrior*s.residentsElsewhere())
+}
+
+func (s *State) residentsElsewhere() float64 {
+	t := 0
+	for _, p := range s.V.Plots {
+		if p.ID != s.mp() {
+			t += len(p.Residents)
+		}
+	}
+	return float64(t)
+}
+
+// holdTrust separates a Trade holder's relief pool from its own food
+// (changes.md): every decision except the Trade gift sees only its own food,
+// so it never eats or hands out carrots donated for relief.
+func (s *State) holdTrust() {
+	if s.role(s.mp(), "trade") != s.Self {
+		s.C.Me.Pool = 0
+		return
+	}
+	s.C.Me.Pool = math.Min(s.C.Me.Pool, float64(s.V.Self.Food))
+	s.V.Self.Food -= int(s.C.Me.Pool)
 }

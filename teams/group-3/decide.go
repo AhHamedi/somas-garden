@@ -2,6 +2,7 @@ package main
 
 import (
 	"math"
+	"slices"
 	"sort"
 )
 
@@ -55,17 +56,34 @@ func (s *State) cAgent(id int, x float64) float64 {
 	return x
 }
 
-// decision is Eq. 1, normalised (plan.md §3.2).
+// decision is Eq. 1 with an empathy weight (plan.md §3.2, changes.md):
+// k·f_self + e·mean_B c_B(f_B). With e = 1 the other residents together count
+// as much as we do, whatever the plot size.
 func (s *State) decision(e evalRes) float64 {
 	d := s.cAgent(e.ids[0], e.f[0])
-	if n := len(e.ids) - 1; n > 0 {
-		t := 0.0
-		for i := 1; i < len(e.ids); i++ {
-			t += s.cAgent(e.ids[i], e.f[i])
-		}
-		d += t / float64(n)
+	t := 0.0
+	for i := 1; i < len(e.ids); i++ {
+		t += s.cAgent(e.ids[i], e.f[i])
 	}
-	return d
+	return d + s.C.P.Empathy*t/math.Max(1, float64(len(e.ids)-1))
+}
+
+// social is ΔC_self + e·mean ΔC_others for a vector of per-resident changes.
+func (s *State) social(dc []float64) float64 {
+	t := 0.0
+	for _, x := range dc[1:] {
+		t += x
+	}
+	return dc[0] + s.C.P.Empathy*t/math.Max(1, float64(len(dc)-1))
+}
+
+// perOther is the weight one other resident on our plot gets: e / (N − 1).
+func (s *State) perOther() float64 {
+	n := 1
+	if pi := s.mp(); pi >= 0 {
+		n = len(s.V.Plots[pi].Residents)
+	}
+	return s.C.P.Empathy / math.Max(1, float64(n-1))
 }
 
 // modelOnly is the same evaluation with memory switched off (instrumentation).
@@ -116,21 +134,10 @@ func (s *State) deltaC(with, without evalRes) []float64 {
 	return out
 }
 
-// spread is ΔĈ_self + mean of the other ΔĈ after normalising by the largest |ΔC|.
-func spread(dc []float64) float64 {
-	mx := 1e-9
-	for _, x := range dc {
-		mx = math.Max(mx, math.Abs(x))
-	}
-	u := dc[0] / mx
-	if len(dc) > 1 {
-		t := 0.0
-		for _, x := range dc[1:] {
-			t += x / mx
-		}
-		u += t / float64(len(dc)-1)
-	}
-	return u
+// spread is the net social gain ΔC_self + e·mean ΔC_others, in units of our own
+// cost |ΔC_self| (D8). Positive when the plot gains more than we give up.
+func (s *State) spread(dc []float64) float64 {
+	return s.social(dc) / math.Max(1e-9, math.Abs(dc[0]))
 }
 
 func (s *State) pick(scores []float64, tau float64) int {
@@ -175,22 +182,45 @@ func (s *State) doPlacement() int {
 		placed += float64(len(p.Residents))
 	}
 	pop := totCap / math.Max(1, float64(st.CapacityPerAgent))
-	rest := math.Max(0, pop-placed-1) / float64(max(1, n))
+	rest := math.Max(0, pop-placed-1)
 	g := float64(st.DailyGrowthPercent) / 100
 	need := math.Max(1, float64(st.DailyFood))
+	// Carrying capacity (changes.md): a field of stock S feeds g·S/((1+g)·need)
+	// residents indefinitely. The expected final crowd is those already there,
+	// us, and later arrivals spread in proportion to capacity. A plot that can't
+	// feed its crowd starves some of them, whoever they are, so we only join an
+	// over-full plot when every plot is over-full, choosing the least over-full.
 	scores := make([]float64, n)
+	feasible := false
+	fedOf := make([]float64, n)
 	for i, p := range v.Plots {
-		y := g * s.stockOf(i) / ((1 + g) * (float64(len(p.Residents)) + 1 + rest))
-		food := 2 * clamp(y/need-1, -1, 0.5)
-		sc := par.WSun*p.Regeneration/math.Max(1, st.MindCapacity) + par.WFood*food
+		final := float64(len(p.Residents)) + 1 + rest*float64(p.Capacity)/math.Max(1, totCap)
+		carry := g * s.stockOf(i) / ((1 + g) * need)
+		fedOf[i] = clamp(carry/final, 0, 1)
+		feasible = feasible || final <= carry*(1+par.PlaceSlack)
+	}
+	for i, p := range v.Plots {
+		final := float64(len(p.Residents)) + 1 + rest*float64(p.Capacity)/math.Max(1, totCap)
+		carry := g * s.stockOf(i) / ((1 + g) * need)
+		if feasible && final > carry*(1+par.PlaceSlack) {
+			scores[i] = math.Inf(-1)
+			continue
+		}
+		if !feasible {
+			scores[i] = fedOf[i]
+			continue
+		}
+		y := g * s.stockOf(i) / ((1 + g) * final)
+		spare := clamp((y-need)/need, 0, 0.5)
+		sc := par.WSun*p.Regeneration/math.Max(1, st.MindCapacity) + par.WFood*spare
 		if k := float64(len(p.Residents)); k > 0 {
-			var c, m, g float64
+			var c, m, gr float64
 			for _, id := range p.Residents {
 				c += s.cs(id)
 				m += s.compat(id)
-				g += s.gFood(id) / 3
+				gr += s.gFood(id) / 3
 			}
-			sc += (par.WSoc*c + par.WSim*m - par.WGreed*g) / k
+			sc += (par.WSoc*(c/k-0.5) + par.WSim*(m/k-0.5) - par.WGreed*(gr/k-1.0/3)) * 0.5
 		}
 		scores[i] = sc
 	}
@@ -205,54 +235,59 @@ func (s *State) actD2(i int) []float32 {
 
 func (s *State) doRanking(l *look, x []float32) ([]int, int) {
 	q := s.baseQueue()
-	all := s.residents()
-	// Only the KCand residents with the lowest cheap score (credit,
-	// compatibility, greed) are candidates for last place (changes.md).
-	proxy := func(i int) float64 {
-		if i == s.Self {
-			return math.Inf(1)
-		}
-		return s.cs(i) + s.compat(i) - s.gFood(i)/3
-	}
-	sort.SliceStable(all, func(a, b int) bool { return proxy(all[a]) > proxy(all[b]) })
-	cut := max(0, len(all)-s.Par.KCand)
-	head, res := all[:cut:cut], append([]int(nil), all[cut:]...)
-	val, valM := map[int]float64{}, map[int]float64{}
-	wsum := 0.0
-	for _, i := range res {
-		o := s.baseOpts()
-		o.queue = moveTo(q, i, len(q))
-		e := s.eval(l, o, x, s.actD2(i))
-		val[i] = s.decision(e)
-		valM[i] = s.decision(modelOnly(e))
-		wsum += e.w
-	}
-	b, bm := res[0], res[0]
-	for _, i := range res {
-		if val[i] > val[b] {
-			b = i
-		}
-		if valM[i] > valM[bm] {
-			bm = i
+	res := s.residents()
+	// Empathy-based queue (changes.md): for each resident B, how much does B's
+	// welfare depend on going early? Delta_B = f_B(first) - f_B(last), from the
+	// rules model (understanding B's situation: food and body are observed).
+	// Priority weighs it by how much we care: k for us, e/(N-1) through c_B for
+	// each other resident (compassion). The ballot is the residents by priority.
+	pri := map[int]float64{}
+	if s.contested() {
+		others := math.Max(1, float64(len(res)-1))
+		for _, b := range res {
+			oF, oL := s.baseOpts(), s.baseOpts()
+			oF.queue, oL.queue = moveTo(q, b, 0), moveTo(q, b, len(q))
+			mF, mL := s.simulate(oF), s.simulate(oL)
+			for i, id := range mF.ids {
+				if id != b {
+					continue
+				}
+				d := s.cAgent(id, mF.v[i]) - s.cAgent(id, mL.v[i])
+				if id != s.Self {
+					d *= s.C.P.Empathy / others
+				}
+				pri[b] = d
+			}
 		}
 	}
-	w := wsum / float64(len(res))
-	s.noteW(w)
-	s.note(w, valM[b] < valM[bm]-1e-6*math.Max(1, math.Abs(valM[bm])))
-	sort.SliceStable(res, func(a, b int) bool {
-		if val[res[a]] != val[res[b]] {
-			return val[res[a]] < val[res[b]]
-		}
-		return res[a] < res[b]
-	})
-	res = append(head, res...)
-	// Today's predictions for the empathy measure (plan.md §8.3).
+	// Highest priority first; ties (including an uncontested field, where every
+	// Delta is 0) keep the plot's existing order.
+	ballot := append([]int(nil), q...)
+	sort.SliceStable(ballot, func(a, b int) bool { return pri[ballot[a]] > pri[ballot[b]] })
+	s.noteW(0)
+	s.note(0, false)
+	// Today's predictions for the empathy measure (plan.md section 8.3).
 	base := s.simulate(s.baseOpts())
 	for i, id := range base.ids {
 		r := s.rec(id)
 		r.Pred, r.HasP = base.gain[i], true
 	}
-	return res, res[len(res)-1]
+	return ballot, ballot[len(ballot)-1]
+}
+
+// contested reports whether the field can't satisfy every predicted request
+// today, so harvest order matters.
+func (s *State) contested() bool {
+	pi := s.mp()
+	if pi < 0 {
+		return false
+	}
+	T := s.target(pi)
+	want := 0.0
+	for _, id := range s.residents() {
+		want += math.Max(float64(s.V.Settings.DailyFood), math.Round(s.gFood(id)*T))
+	}
+	return s.stockOf(pi) < want
 }
 
 // ---- D3: request carrots (plan.md §9.3) ----
@@ -263,32 +298,73 @@ func (s *State) doHarvest(l *look, x []float32) (int, []float32) {
 	food := float64(v.Self.Food)
 	free := math.Max(0, s.storageCap(s.Self)-food)
 	need := float64(v.Settings.DailyFood)
-	set := map[float64]bool{0: true, math.Min(free, math.Max(0, need+float64(par.BFood)-food)): true}
+	// Survival guard (changes.md): never request less than today's meal. Body
+	// holds a single day, so one missed meal is exclusion, and an excluded
+	// agent can help no one; this is a constraint, not a scored trade-off.
+	floor := math.Min(free, math.Max(0, need-food))
+	set := map[float64]bool{floor: true, math.Min(free, math.Max(0, need+float64(par.BFood)-food)): true}
 	for _, m := range par.HMult {
 		set[math.Min(free, math.Round(m*T))] = true
 	}
 	var cands []float64
 	for c := range set {
-		cands = append(cands, c)
+		if c >= floor {
+			cands = append(cands, c)
+		}
 	}
 	sort.Float64s(cands)
 	heur := math.Min(free, math.Round(T))
-	scores := make([]float64, len(cands))
-	scoresM := make([]float64, len(cands))
-	ws := make([]float64, len(cands))
+	if o := s.baseOpts(); o.quota >= 0 && o.enforced {
+		heur = math.Min(heur, o.quota) // anchor at the quota when Justice can sanction
+	}
+	heur = math.Max(heur, floor)
+	// Each candidate is a pair: the meal rule c, plus x carrots paid into the
+	// relief pool through our Trade holder (only when the plot has one).
+	trade := s.role(s.mp(), "trade")
+	xs := []float64{0}
+	if trade >= 0 {
+		xs = append(xs, 1)
+	}
+	type pair struct{ c, x float64 }
+	var ps, all []pair
+	for _, c := range cands {
+		for _, x := range xs {
+			if x == 0 || c+x <= free {
+				all = append(all, pair{c, x})
+				// Collective survival guard (changes.md): only rules that, if
+				// everyone followed them, still feed every resident to month end.
+				if s.ruleFeasible(c/math.Max(T, 0.5), x) {
+					ps = append(ps, pair{c, x})
+				}
+			}
+		}
+	}
+	if len(ps) == 0 {
+		ps = all // the field can't feed everyone whatever we do: judge on value
+	}
+	scores := make([]float64, len(ps))
+	scoresM := make([]float64, len(ps))
+	ws := make([]float64, len(ps))
 	act := func(c float64) []float32 { return f32(c/12, c/math.Max(1, T)) }
-	for i, c := range cands {
+	for i, p := range ps {
 		o := s.baseOpts()
-		o.myReq = c
-		e := s.eval(l, o, x, act(c))
-		scores[i] = s.decision(e) - par.BetaH*(1-e.w)*math.Abs(c-heur)/12
-		scoresM[i] = s.decision(modelOnly(e)) - par.BetaH*math.Abs(c-heur)/12
+		o.myReq = p.c + p.x
+		// Judge the request as a rule everyone on the plot follows (changes.md).
+		o.uniM = p.c / math.Max(T, 0.5)
+		o.insX = p.x
+		if p.x > 0 && trade != s.Self {
+			o.give = map[int]float64{trade: p.x}
+		}
+		e := s.eval(l, o, x, act(p.c+p.x))
+		scores[i] = s.decision(e) - par.BetaH*(1-e.w)*math.Abs(p.c-heur)/12
+		scoresM[i] = s.decision(modelOnly(e)) - par.BetaH*math.Abs(p.c-heur)/12
 		ws[i] = e.w
 	}
 	k := s.pick(scores, par.TauAct)
 	s.noteW(ws[k])
 	s.note(ws[k], overrode(argmax(scores), scoresM))
-	return int(cands[k]), act(cands[k])
+	s.C.Me.InsX = ps[k].x
+	return int(ps[k].c + ps[k].x), act(ps[k].c + ps[k].x)
 }
 
 // ---- D4: pledge, fixed rule (plan.md §9.4) ----
@@ -303,8 +379,11 @@ func (s *State) doPledge() float64 {
 	if yes <= 0 {
 		yes = float64(len(v.Plots[pi].Residents)) / 2
 	}
-	s.C.Me.Found = sigmoid(s.motionZ(Proposal{Kind: "found", Plot: pi}))
-	if s.C.Me.Found < s.Par.GateTheta || yes >= st.GovernmentCost {
+	// Pledge when founding is worth its cost under the Decision function
+	// (changes.md), not by the relevance score.
+	val, _, _ := s.motionValue(nil, nil, Proposal{Kind: "found", Plot: pi}, nil, nil)
+	s.C.Me.Found = val
+	if val <= s.C.P.Engagement*st.ProposalCost || yes >= st.GovernmentCost {
 		return 0
 	}
 	avail := v.Self.Mind - st.VoteCost - st.ProposalCost
@@ -448,7 +527,17 @@ func (s *State) doTransfers(l *look, x []float32) transferOut {
 		e := s.eval(l, o, x, f32(a...))
 		return e
 	}
-	// D8: donate to our Trade holder.
+	// D8a: pay into the relief pool what was set aside for it at harvest.
+	if R := s.role(pi, "trade"); R >= 0 && R != s.Self {
+		if c := math.Floor(math.Min(s.C.Me.InsX, math.Max(0, food-need))); c >= 1 {
+			out.donate = int(c)
+			give[R] += c
+			F = math.Max(0, F-c)
+			act[0], act[1] = c/12, 1
+		}
+	}
+	s.C.Me.InsX = 0
+	// D8b: donate further spare to our Trade holder.
 	if R := s.role(pi, "trade"); R >= 0 && R != s.Self && F >= 1 {
 		e0 := ev(opts(), act)
 		o := opts()
@@ -456,15 +545,27 @@ func (s *State) doTransfers(l *look, x []float32) transferOut {
 		a1 := append([]float64(nil), act...)
 		a1[0], a1[1] = F/12, 1
 		e1 := ev(o, a1)
-		phi := clamp(par.EtaDon*math.Pow(s.cs(R), par.Rho)*spread(s.deltaC(e1, e0)), 0, 1)
-		phiM := clamp(par.EtaDon*math.Pow(s.cs(R), par.Rho)*spread(s.deltaC(modelOnly(e1), modelOnly(e0))), 0, 1)
+		phi := clamp(par.EtaDon*math.Pow(s.cs(R), par.Rho)*s.spread(s.deltaC(e1, e0)), 0, 1)
+		phiM := clamp(par.EtaDon*math.Pow(s.cs(R), par.Rho)*s.spread(s.deltaC(modelOnly(e1), modelOnly(e0))), 0, 1)
 		s.note(e1.w, math.Floor(phi*F) != math.Floor(phiM*F))
 		if d := math.Floor(phi * F); d >= 1 {
-			out.donate = int(d)
+			out.donate += int(d)
 			give[R] += d
 			act[0], act[1] = d/12, d/F
 			s.noteW(e1.w)
 		}
+	}
+	// Food bank (changes.md): as Trade holder, when our own residents can no
+	// longer get a meal from the field, or on the last day (the meteor wipes
+	// the pool), hand pool carrots to the residents short of a meal, by direct
+	// donation (Trade can gift to only one resident a day).
+	if bank := s.foodBank(); len(bank) > 0 {
+		out.donations = bank
+		out.act = f32(act...)
+		if s.role(pi, "justice") == s.Self {
+			out.orders = s.sanctions(l, x, ev, opts, act)
+		}
+		return out
 	}
 	// D13: donate directly to residents.
 	F2 := F - float64(out.donate)
@@ -484,16 +585,7 @@ func (s *State) doTransfers(l *look, x []float32) transferOut {
 			a1 := append([]float64(nil), act...)
 			a1[2], a1[3], a1[4], a1[5] = F2/12, 1, 1/float64(len(others)), s.cs(j)
 			e1 := ev(o, a1)
-			dc := s.deltaC(e1, e0)
-			val := dc[0]
-			if len(dc) > 1 {
-				t := 0.0
-				for _, d := range dc[1:] {
-					t += d
-				}
-				val += t / float64(len(dc)-1)
-			}
-			vals[k] = val
+			vals[k] = s.social(s.deltaC(e1, e0))
 		}
 		mx := 1e-9
 		for _, x := range vals {
@@ -520,9 +612,12 @@ func (s *State) doTransfers(l *look, x []float32) transferOut {
 			act[2], act[3], act[4], act[5] = total/12, total/F2, nrec/float64(len(others)), csum/nrec
 		}
 	}
-	// D9: Trade gift.
+	// D9: Trade gift, from what is left after today's donations.
 	if s.role(pi, "trade") == s.Self {
-		FT := math.Max(0, food-need-float64(par.BFood))
+		FT := F - float64(out.donate) + math.Floor(s.C.Me.Pool)
+		for _, d := range out.donations {
+			FT -= float64(d.Amount)
+		}
 		if FT >= 1 {
 			out.gift = s.tradeGift(l, x, FT, ev, opts, act)
 		}
@@ -535,88 +630,81 @@ func (s *State) doTransfers(l *look, x []float32) transferOut {
 	return out
 }
 
-func (s *State) tradeGift(l *look, x []float32, FT float64, ev func(simOpts, []float64) evalRes, opts func() simOpts, act []float64) *Offer {
-	v, st, par := s.V, s.V.Settings, s.Par
-	e0 := ev(opts(), act)
-	type cand struct {
-		to    int
-		val   float64
-		cs    float64
-		aid   int
-		other bool
+func (s *State) tradeGift(l *look, x []float32, FT float64, ev func(simOpts, []float64) evalRes, ownOpts func() simOpts, act []float64) *Offer {
+	// Blight relief is a duty shared out deterministically (changes.md).
+	if to, amt := s.reliefDuty(FT); amt >= 1 {
+		act[6], act[7], act[8] = amt/60, 1, s.cs(to)
+		return &Offer{To: to, Amount: int(amt)}
 	}
-	var cs []cand
-	for _, j := range s.others() {
-		o := opts()
-		o.give[j] += FT
-		a1 := append([]float64(nil), act...)
-		a1[6], a1[8], a1[9] = FT/60, s.cs(j), s.rec(j).Food/12
-		e1 := ev(o, a1)
-		dc := s.deltaC(e1, e0)
-		cs = append(cs, cand{to: j, val: dc[0] + meanTail(dc), cs: s.cs(j)})
-	}
-	for _, p := range v.Plots {
-		t := s.role(p.ID, "trade")
-		if p.ID == s.mp() || t < 0 {
-			continue
-		}
-		o := opts()
-		o.giveOut = FT
-		a1 := append([]float64(nil), act...)
-		a1[6], a1[7], a1[8] = FT/60, 1, s.cs(t)
-		e1 := ev(o, a1)
-		dc := s.deltaC(e1, e0)
-		ext := 0.0
-		if p.AidNeeded > 0 {
-			pr := math.Min(1, FT/float64(p.AidNeeded))
-			f, m, _ := s.gModel(s.stockOf(p.ID), float64(p.Capacity), float64(len(p.Residents)), float64(st.Days-v.Day), 0, st.BodyCapacity, p.Regeneration, 0)
-			ext = pr * (f + m)
-		}
-		cs = append(cs, cand{to: t, val: dc[0] + meanTail(dc) + par.EtaExt*ext, cs: s.cs(t), aid: p.AidNeeded, other: true})
-	}
-	if len(cs) == 0 {
+	// Otherwise only local gifts, from our own surplus (never the trust), and
+	// only when clearly worth it: values near zero must not turn into gifts.
+	local := FT - math.Floor(s.C.Me.Pool)
+	if local < 1 {
 		return nil
 	}
-	mx := 1e-9
-	for _, c := range cs {
-		mx = math.Max(mx, math.Abs(c.val))
-	}
-	best, bs := -1, 0.0
-	for k, c := range cs {
-		if sc := par.EtaGift * math.Pow(c.cs, par.Rho) * c.val / mx; sc > bs {
-			best, bs = k, sc
+	e0 := ev(ownOpts(), act)
+	best, bv := -1, s.C.P.Engagement*0.5
+	for _, j := range s.others() {
+		o := ownOpts()
+		o.give[j] += local
+		a1 := append([]float64(nil), act...)
+		a1[6], a1[8], a1[9] = local/60, s.cs(j), s.rec(j).Food/12
+		val := s.social(s.deltaC(ev(o, a1), e0)) * s.Par.EtaGift * math.Pow(s.cs(j), s.Par.Rho)
+		if val > bv {
+			best, bv = j, val
 		}
 	}
 	if best < 0 {
 		return nil
 	}
-	c := cs[best]
-	amt := math.Floor(FT * clamp(bs, 0, 1))
-	if c.other && c.aid > 0 {
-		amt = math.Max(amt, math.Min(FT, float64(c.aid)))
-	}
-	if amt < 1 {
-		return nil
-	}
-	act[6], act[7], act[8] = amt/60, b2f(c.other), c.cs
-	return &Offer{To: c.to, Amount: int(amt)}
+	act[6], act[7], act[8] = local/60, 0, s.cs(best)
+	return &Offer{To: best, Amount: int(local)}
 }
 
-func meanTail(dc []float64) float64 {
-	if len(dc) < 2 {
-		return 0
+// reliefDuty assigns this Trade holder to one blighted plot and returns the
+// recipient and amount. Helpers are the other plots' Trade holders with a
+// store, sorted by ID; helper i serves blighted plot i mod B, and sends
+// ceil(ReliefMargin × need ÷ helpers serving that plot). Every holder
+// computes the same assignment from public roles and observed stores.
+func (s *State) reliefDuty(FT float64) (int, float64) {
+	v := s.V
+	var blighted []int
+	for _, p := range v.Plots {
+		if p.ID != s.mp() && p.AidNeeded > 0 && s.role(p.ID, "trade") >= 0 {
+			blighted = append(blighted, p.ID)
+		}
 	}
-	t := 0.0
-	for _, d := range dc[1:] {
-		t += d
+	if len(blighted) == 0 {
+		return -1, 0
 	}
-	return t / float64(len(dc)-1)
+	isB := func(pid int) bool { return slices.Contains(blighted, pid) }
+	var helpers []int
+	for _, p := range v.Plots {
+		if h := s.role(p.ID, "trade"); h >= 0 && !isB(p.ID) && (h == s.Self || s.rec(h).Food >= 1) {
+			helpers = append(helpers, h)
+		}
+	}
+	slices.Sort(helpers)
+	me := slices.Index(helpers, s.Self)
+	if me < 0 {
+		return -1, 0
+	}
+	b := len(blighted)
+	target := blighted[me%b]
+	serving := 0
+	for i := range helpers {
+		if i%b == me%b {
+			serving++
+		}
+	}
+	need := float64(v.Plots[target].AidNeeded)
+	share := math.Ceil(s.Par.ReliefMargin * need / float64(max(1, serving)))
+	return s.role(target, "trade"), math.Floor(math.Min(FT, share))
 }
 
 func (s *State) sanctions(l *look, x []float32, ev func(simOpts, []float64) evalRes, opts func() simOpts, act []float64) []Order {
 	v, st, par := s.V, s.V.Settings, s.Par
 	mind := v.Self.Mind - v.Self.Pledges["local"]
-	n := math.Max(1, float64(len(s.others())))
 	var out []Order
 	e0 := ev(opts(), act)
 	for _, c := range v.SanctionCases {
@@ -642,7 +730,7 @@ func (s *State) sanctions(l *look, x []float32, ev func(simOpts, []float64) eval
 				harm = -0.5 * s.gFood(c.Target) * s.rec(c.Target).Recv
 				sev = 0.6
 			}
-			val := harm/n + par.EtaDet*sev*ex*(1-s.cs(c.Target)) - s.C.P.Engagement*st.JusticeCost
+			val := s.perOther()*harm + par.EtaDet*sev*ex*(1-s.cs(c.Target)) - s.C.P.Engagement*st.JusticeCost
 			if val > bv {
 				best, bv = opt, val
 			}
@@ -716,4 +804,81 @@ func (s *State) doEating(l *look, x []float32) (int, float64, []float32) {
 	s.noteW(ws[k])
 	s.note(ws[k], overrode(argmax(scores), scoresM))
 	return int(cs[k].eat), cs[k].think, act(cs[k])
+}
+
+// foodBank lists pool donations to residents short of today's meal, when we
+// hold Trade and either the field can't feed the plot or this is the last day.
+func (s *State) foodBank() []Offer {
+	v, st := s.V, s.V.Settings
+	pi := s.mp()
+	pool := math.Floor(s.C.Me.Pool)
+	if pi < 0 || s.role(pi, "trade") != s.Self || pool < 1 {
+		return nil
+	}
+	need := float64(st.DailyFood)
+	n := float64(len(v.Plots[pi].Residents))
+	if v.Day < st.Days && s.stockOf(pi) >= need*n {
+		return nil
+	}
+	others := s.others()
+	sort.SliceStable(others, func(a, b int) bool { return s.rec(others[a]).Food < s.rec(others[b]).Food })
+	var out []Offer
+	for _, j := range others {
+		short := math.Ceil(need - s.rec(j).Food)
+		if v.Day >= st.Days {
+			short = math.Max(short, math.Floor(pool/math.Max(1, float64(len(others))))) // last day: share it out
+		}
+		if short < 1 || pool < 1 {
+			continue
+		}
+		g := math.Min(short, pool)
+		out = append(out, Offer{To: j, Amount: int(g)})
+		pool -= g
+	}
+	return out
+}
+
+// ruleFeasible projects the harvest rule "take m × the fair share (at least
+// the meal), and pay x into the pool today" to the meteor, followed by the
+// share u of residents assumed to follow it (the rest keep their observed
+// greed). It is feasible if the field plus the residents' stores cover every
+// resident's meal, with a margin, on every remaining day.
+func (s *State) ruleFeasible(m, x float64) bool {
+	v, st, par := s.V, s.V.Settings, s.Par
+	pi := s.mp()
+	if pi < 0 {
+		return true
+	}
+	need := float64(st.DailyFood) * (1 + par.FeasMargin)
+	g := float64(st.DailyGrowthPercent) / 100
+	capf := float64(v.Plots[pi].Capacity)
+	ids := s.residents()
+	n := float64(len(ids))
+	obs := 0.0
+	stores := float64(v.Self.Food)
+	for _, id := range ids[1:] {
+		obs += s.gFood(id)
+		stores += s.rec(id).Food
+	}
+	obs /= math.Max(1, n-1)
+	u := s.C.P.Universal
+	greed := (m + (n-1)*(u*m+(1-u)*obs)) / n
+	S := s.stockOf(pi)
+	days := st.Days - v.Day + 1
+	for t := 0; t < days; t++ {
+		y := math.Max(need, greed*g*S/((1+g)*n))
+		pay := 0.0
+		if t == 0 {
+			pay = x
+		}
+		take := math.Min((y+pay)*n, S)
+		eaten := math.Min(take, y*n)
+		stores += eaten - need*n
+		if stores < 0 {
+			return false
+		}
+		// Expected stock lost to relieved blights (changes.md).
+		S = math.Max(0, math.Min(capf, (S-take)*(1+g))-st.BlightChance*(float64(st.DailyFood)-1)*n)
+	}
+	return true
 }

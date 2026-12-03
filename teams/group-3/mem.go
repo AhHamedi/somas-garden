@@ -9,7 +9,7 @@ import (
 // Private memory is {"c": core, "b": bank}. The bank is packed float32 binary
 // (JSON encodes []byte as base64) and is decoded only by phases that use it.
 
-const memVersion = 3
+const memVersion = 8
 
 // AgentRec is what we know about one agent (including ourselves).
 type AgentRec struct {
@@ -84,6 +84,8 @@ type PlotRec struct {
 	IDay float64 `json:"idy,omitempty"` // net carrots in from other plots
 	BDay float64 `json:"bdy,omitempty"` // breaches
 	DDay float64 `json:"ddy,omitempty"` // carrots donated by residents
+	TDon float64 `json:"tdn,omitempty"` // carrots donated to the Trade holder today
+	DonE float64 `json:"dne,omitempty"` // EMA of daily donations to the Trade holder
 }
 
 // SelfRec holds facts about us that are not per-agent.
@@ -94,7 +96,9 @@ type SelfRec struct {
 	Pass   float64 `json:"ps,omitempty"` // EMA pass rate of our proposals
 	LastP  int     `json:"lp,omitempty"` // day we last proposed
 	Gate   float64 `json:"gt,omitempty"`
-	Found  float64 `json:"fd,omitempty"` // relevance of founding today
+	Found  float64 `json:"fd,omitempty"` // modelled value of founding today
+	InsX   float64 `json:"ix,omitempty"` // carrots harvested today to pay into the relief pool
+	Pool   float64 `json:"pl,omitempty"` // as Trade holder: donations held in trust for relief
 }
 
 // Core is the part of memory decoded on every call.

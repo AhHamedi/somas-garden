@@ -26,7 +26,7 @@ func (s *State) mp() int {
 
 func (s *State) storageCap(id int) float64 {
 	if s.role(s.mp(), "trade") == id {
-		return float64(s.V.Settings.RepresentativeCapacity)
+		return float64(s.V.Settings.RepresentativeCapacity) - s.C.Me.Pool
 	}
 	return float64(s.V.Settings.PersonalCapacity)
 }
@@ -35,109 +35,55 @@ func (s *State) storageCap(id int) float64 {
 func (s *State) stateVec() ([]float32, [auxN]float32, [4]float32) {
 	v, st := s.V, s.V.Settings
 	p := s.V.Plots[s.mp()]
-	pr := s.plotRec(p.ID)
 	others := s.others()
 	n := float64(max(1, len(p.Residents)))
+	no2 := math.Max(1, float64(len(others)))
 	days := float64(max(1, st.Days))
 	capf := math.Max(1, float64(p.Capacity))
 	mcap := math.Max(1, st.MindCapacity)
 	pcap := math.Max(1, float64(st.PersonalCapacity))
-	me := s.rec(s.Self)
-	var x []float64
-	add := func(xs ...float64) { x = append(x, xs...) }
-	col := func(f func(r *AgentRec) float64, scale float64) []float64 {
-		var vs []float64
-		for _, id := range others {
-			vs = append(vs, f(s.rec(id))/scale)
-		}
-		return stats7(vs)
-	}
+	need := math.Max(1, float64(st.DailyFood))
+	g := math.Max(1e-9, float64(st.DailyGrowthPercent)/100)
 	drem := days - float64(v.Day)
-	// s_g
-	add(float64(v.Day)/days, drem/days)                                          // G2
-	add(s.stockOf(p.ID) / capf)                                                         // G3
-	add(capf / n / math.Max(1, float64(st.CapacityPerAgent)*1.2))               // G4
-	add(n / 50)                                                                  // G5
-	add(p.Regeneration / mcap)                                                   // G6
-	add(b2f(p.CropEvent == ""), b2f(p.CropEvent == "blight"), b2f(p.CropEvent == "bumper"), float64(p.AidNeeded)/n) // G7
-	grant := math.Max(1, float64(v.Self.VotingWeight))
-	add(float64(v.Self.Food)/s.storageCap(s.Self), v.Self.Body/st.BodyCapacity, v.Self.Mind/mcap,
-		float64(v.Self.VotingTokens)/grant, v.Self.Pledges["local"]/mcap) // G8
-	add(col(func(r *AgentRec) float64 { return r.Food }, pcap)...)            // G9
-	add(col(func(r *AgentRec) float64 { return r.Body }, st.BodyCapacity)...) // G10
-	add(col(func(r *AgentRec) float64 { return r.Mind }, mcap)...)            // G11
-	add(col(func(r *AgentRec) float64 { return r.PolM }, mcap)...)            // G12
-	add(me.PolM / mcap)
-	q, hasQ := p.Rules["quota"]
-	add(b2f(hasQ && q.Mode == "limited"), q.Amount/pcap) // G13
-	frac := st.RuleFraction
-	if t, ok := p.Rules["threshold"]; ok {
-		frac = t.Amount
-	}
-	ta := p.Rules["tokenAllocation"]
-	add(b2f(p.Rules["harvestOrder"].Mode == "random"), frac,
-		b2f(ta.Mode == "" || ta.Mode == "equal"), b2f(ta.Mode == "restraint" || ta.Mode == "productivity"),
-		b2f(ta.Mode == "participation" || ta.Mode == "alignment"), ta.Amount/math.Max(1, float64(st.VotingTokens)), float64(ta.Limit)/12) // G14
+	S := s.stockOf(p.ID)
 	tr0, ju0 := s.role(p.ID, "trade"), s.role(p.ID, "justice")
-	add(b2f(p.Government), b2f(tr0 >= 0), b2f(ju0 >= 0), b2f(tr0 == s.Self), b2f(ju0 == s.Self)) // G15
-	add(pr.Breach, float64(len(v.SanctionCases))/n, b2f(v.Self.LastPlaceUntil >= v.AbsoluteDay)) // G16
-	add(s.queuePos()) // G17
-	gave, got := 0.0, 0.0
-	for i := range s.C.Ag {
-		gave += s.C.Ag[i].GTd
-		got += s.C.Ag[i].RTd
-	}
-	add(pr.DDay/n/pcap, gave/pcap, got/pcap) // G18
-	blighted, other, no := 0.0, 0.0, 0.0
-	for _, q := range v.Plots {
-		blighted += b2f(q.CropEvent == "blight")
-		if q.ID != p.ID {
-			other += s.stockOf(q.ID) / math.Max(1, float64(q.Capacity))
-			no++
-		}
-	}
-	add(blighted/float64(max(1, len(v.Plots))), other/math.Max(1, no)) // G19
-	// s_l
-	add(col(func(r *AgentRec) float64 { return r.ReqR }, 3)...) // L1
-	add(s.C.P.Gluttony / 3)
-	add(float64(v.AbsoluteDay-pr.TSince)/days*b2f(tr0 >= 0), float64(v.AbsoluteDay-pr.JSince)/days*b2f(ju0 >= 0)) // L2
-	add(col(func(r *AgentRec) float64 { return r.Recv }, pcap)...) // L3
-	add(pr.Inter / pcap)                                           // L4
-	var cmp, agr, pos2, neg, phs, phn, tr float64
+	// Compact, decision-relevant state (changes.md, v5). Index 0 and 1 must stay
+	// the day and the days remaining: the lookahead rescales returns with x[1].
+	steady := need * n * (1 + g) / g // stock that exactly feeds n residents indefinitely
+	carry := g * S / ((1 + g) * need) // residents the current stock feeds indefinitely
+	var ofood, ominFood, ogreed float64
+	ominFood = math.Inf(1)
 	for _, id := range others {
-		cmp += s.compat(id)
-		agr += s.agree(id)
 		r := s.rec(id)
-		pos2 += math.Max(0, r.Bal)
-		neg += math.Max(0, -r.Bal)
-		tr += r.FromU + r.ToUs
-		if r.FromU > 0 {
-			phs += s.phi(id)
-			phn++
-		}
+		ofood += r.Food
+		ominFood = math.Min(ominFood, r.Food)
+		ogreed += s.gFood(id)
 	}
-	no2 := math.Max(1, float64(len(others)))
-	phiMean := s.Par.Phi0
-	if phn > 0 {
-		phiMean = phs / phn
+	if len(others) == 0 {
+		ominFood = 0
 	}
-	add(cmp/no2, agr/no2)                                // L5
-	add(pos2/no2/pcap, neg/no2/pcap, phiMean)            // L6
-	add(tr / no2 / pcap)                                 // L7
-	add(col(func(r *AgentRec) float64 { return r.Tok }, 1)...) // L8
-	gm := 0.0
-	for _, id := range others {
-		gm += s.gMind(id)
+	q, hasQ := p.Rules["quota"]
+	quota := b2f(hasQ && q.Mode == "limited" && ju0 >= 0)
+	x := []float64{
+		float64(v.Day) / days,                          // 0 day of the month
+		drem / days,                                    // 1 days remaining
+		clamp(S/steady, 0, 3),                          // 2 stock relative to the steady-state level
+		clamp(n/math.Max(0.5, carry), 0, 3),            // 3 residents relative to carrying capacity
+		S / capf,                                       // 4 field fullness
+		float64(v.Self.Food) / s.storageCap(s.Self),    // 5 our food
+		v.Self.Body / st.BodyCapacity,                  // 6 our body
+		v.Self.Mind / mcap,                             // 7 our mind
+		ofood / no2 / pcap,                             // 8 others' mean food
+		ominFood / pcap,                                // 9 hungriest other's food
+		ogreed / no2 / 3,                               // 10 others' mean inferred greed
+		clamp(s.reserveOther()/n, 0, 3),                // 11 relief pool coverage of a blight here
+		b2f(tr0 >= 0),                                  // 12 our plot has a Trade holder
+		b2f(tr0 == s.Self),                             // 13 we hold Trade
+		quota,                                          // 14 an enforced quota
+		b2f(p.CropEvent == "blight" || p.AidNeeded > 0), // 15 blight on our plot today
+		p.Regeneration / mcap,                          // 16 sunlight
+		s.queuePos(),                                   // 17 our place in the harvest queue
 	}
-	add(gm/no2/3, me.Tok)
-	vol := 0.0
-	for _, id := range others {
-		vol += math.Sqrt(s.rec(id).ReqV)
-	}
-	add(vol / no2 / pcap) // L9
-	add(pr.Trend)          // L10
-	add(pr.Mot, pr.Pass)   // L11
-	add(s.meanCS())        // L12
 
 	var aux [auxN]float32
 	var fs, bs float64

@@ -208,18 +208,20 @@ func (s *State) motionOpts(in Proposal) simOpts {
 	o := s.baseOpts()
 	switch in.Kind {
 	case "found":
-		o.reliefP = math.Max(o.reliefP, 0.5*s.Par.ReliefProb)
+		o.tradeQ = math.Max(o.tradeQ, 0.5)
+		o.poolRate = s.assumedPoolRate()
 	case "dissolve":
-		o.reliefP, o.quota, o.enforced = 0, -1, false
+		o.tradeQ, o.quota, o.enforced = 0, -1, false
 	case "elect":
 		if in.Key == "trade" {
-			o.reliefP = s.reliefProb(in.Target)
+			o.tradeQ = s.tradeQual(in.Target)
+			o.poolRate = s.assumedPoolRate()
 		} else {
 			o.enforced = true
 		}
 	case "revoke":
 		if in.Key == "trade" {
-			o.reliefP = 0
+			o.tradeQ = 0
 		} else {
 			o.enforced = false
 		}
@@ -281,7 +283,8 @@ func (s *State) doProposals(l *look, x []float32) ([]Proposal, []float32) {
 	lookback := clamp(s.plotRec(pi).Mot*float64(len(v.Plots[pi].Residents))/3, 0, 1)
 	gate := sigmoid(par.GateB + par.GateA*c5(mo) + par.GateBm*c5(avail/math.Max(1, st.MindCapacity)) - par.GateC*lookback)
 	s.C.Me.Gate = gate
-	if gate < par.GateTheta || avail < st.ProposalCost+st.VoteCost {
+	// Founding is never gated: without a government the plot can't receive relief.
+	if (gate < par.GateTheta && v.Plots[pi].Government) || avail < st.ProposalCost+st.VoteCost {
 		return nil, none
 	}
 	type mc struct {
