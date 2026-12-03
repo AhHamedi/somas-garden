@@ -66,13 +66,13 @@ type Params struct {
 	BetaH, TauAct float64
 	BFood, EMax   int
 	// Ledger and credit.
-	LendDays             float64
-	LendRate             float64
-	Phi0, Alpha          float64
-	WTo, WOut, WDue      float64
-	Lambda, WRec, WV     float64
-	LambdaS              float64
-	ReliefProb           float64
+	LendDays         float64
+	LendRate         float64
+	Phi0, Alpha      float64
+	WTo, WOut, WDue  float64
+	Lambda, WRec, WV float64
+	LambdaS          float64
+	ReliefProb       float64
 	// D1 placement.
 	WSun, WFood, WSoc, WSim, WGreed, TauPlace float64
 	PlaceSlack                                float64 // how far over carrying capacity a plot may be expected to be and still be joined
@@ -81,8 +81,8 @@ type Params struct {
 	HMult []float64
 	// D6 proposals.
 	GateB, GateA, GateBm, GateC, GateTheta, LambdaM float64
-	NSim, MMax                                     int
-	EtaRel                                         float64
+	NSim, MMax                                      int
+	EtaRel                                          float64
 	// D8, D9, D13 transfers.
 	EtaDon, EtaGift, EtaExt, EtaPeer, Rho float64
 	InsPrior                              float64 // carrots per resident per day assumed paid into relief pools once a plot has Trade
@@ -96,20 +96,94 @@ type Params struct {
 
 func defaultParams() Params {
 	return Params{
-		CM: 2000, KM: 20, RhoPrun: 0.5,
-		Kernel: "rbf", H: 0.7, WS: 1, WA: 3, ProbMode: "softmax", Tau: 0.2,
-		Kappa: 2, MemMode: "local", KRoot: 20, HA: 0.15, NA: 3, DayWin: 3, N0: 50, KCand: 8, ECapExtra: 2, PExclSelf: 30, PExclOthers: 100, BodyRisk: 0.25, DiscD: 1, SancP: 0.5, WRel: 1, BetaH: 1, TauAct: 0,
-		BFood: 2, EMax: 2,
-		LendDays: 60, LendRate: 0.15, Phi0: 0.5, Alpha: 2,
-		WTo: 0.5, WOut: 0.4, WDue: 0.4, Lambda: 0.97, WRec: 0.5, WV: 0.5, LambdaS: 0.9,
-		ReliefProb: 0.8,
-		WSun: 1, WFood: 1, WSoc: 1, WSim: 1, WGreed: 1, TauPlace: 0, PlaceSlack: 0,
-		WQ: 0.5, HMult: []float64{0.5, 0.75, 1, 1.25, 1.5, 2},
-		GateB: 0, GateA: 1, GateBm: 1, GateC: 1, GateTheta: 0.5, LambdaM: 0.8,
-		NSim: 3, MMax: 1, EtaRel: 1,
-		EtaDon: 1, EtaGift: 1, EtaExt: 0.5, EtaPeer: 1, Rho: 2, InsPrior: 0.2, ReliefMargin: 1.5, FeasMargin: 0.1,
-		EtaDet: 0.5,
-		WEmp: 5,
+		// Memory bank size and pruning.
+		CM:      128, // bank length that triggers pruning
+		KM:      20,  // cluster centres kept per full bank (scaled by phase count)
+		RhoPrun: 0.5, // fraction of each cluster merged into its centroid
+
+		// State similarity and memory retrieval.
+		Kernel:   "rbf",     // state kernel: "cosine" or "rbf"
+		H:        0.7,       // rbf bandwidth: larger = broader/softer neighbours
+		WS:       1,         // legacy state weight; unused in this build
+		WA:       3,         // legacy action weight; unused in this build
+		ProbMode: "softmax", // branch probabilities: "softmax" or "normalised"
+		Tau:      0.2,       // softmax temperature: smaller = sharper branch choice
+		Kappa:    0,         // support shrinkage: confidence = mass/(mass+kappa)
+		MemMode:  "local",   // "local" = action-matched neighbours, "level" = ignore action
+		KRoot:    5,         // state neighbours retrieved at the root
+		HA:       0.15,      // action-similarity bandwidth in "local" mode (higher reduces the similarity value closer to our action node)
+		NA:       3,         // action-matched memories for half-weight local estimate higher (towards 10) means that decisions are more action based
+		// wheras the lower NA is more state based
+		DayWin: 120, // only match memories within this many days of the month
+		N0:     50,  // scored predictions before memory gets half accuracy weight
+
+		// Evaluation, model projection and action choice.
+		KCand:       8,    // residents fully evaluated for ranking (D2) and sanctions (D13)
+		ECapExtra:   2,    // extra meals/day added to projected eating capacity
+		PExclSelf:   30,   // V penalty if we are projected to be excluded
+		PExclOthers: 30,   // V penalty per other resident projected excluded (scaled by empathy)
+		BodyRisk:    0.25, // risk aversion for low body/food reserves
+		DiscD:       0.9,  // daily discount on future utility (1 = no discount)
+		SancP:       0.8,  // prior chance a quota breach is sanctioned under Justice
+		WRel:        1,    // weight on outstanding relationships/owed balances in V
+		BetaH:       1,    // heuristic-anchor weight when blending model/memory with heuristic
+		TauAct:      0,    // action-choice temperature (0 = always pick the best)
+		BFood:       2,    // food buffer kept before overeating
+		EMax:        2,    // max extra meals/day when overeating
+
+		// Ledger, trust and decay.
+		LendDays:   60,   // days over which an owed balance is repaid
+		LendRate:   0.15, // interest charged on the outstanding ledger
+		Phi0:       0.5,  // prior reciprocity before we have history
+		Alpha:      2,    // pseudo-count strength for ratio estimates (reciprocity etc.)
+		WTo:        0.5,  // legacy ledger weight; unused in this build
+		WOut:       0.4,  // legacy ledger weight; unused in this build
+		WDue:       0.4,  // legacy ledger weight; unused in this build
+		Lambda:     0.97, // daily decay for sanctions/transfer memories
+		WRec:       0.5,  // mix of reciprocity vs generosity in cooperative score cs
+		WV:         0.5,  // mix of voting agreement vs behavioural similarity in compatibility
+		LambdaS:    0.9,  // EMA smoothing for slowly-updated records (higher = smoother)
+		ReliefProb: 0.8,  // assumed success chance of blight relief in the model
+
+		// D1 placement.
+		WSun:       1, // weight on plot regeneration (sun)
+		WFood:      1, // weight on expected spare food above need
+		WSoc:       1, // weight on residents' cooperative score
+		WSim:       1, // weight on compatibility with residents
+		WGreed:     1, // penalty weight for greedy residents
+		TauPlace:   0, // placement temperature (0 = always best plot)
+		PlaceSlack: 0, // allowed over-capacity fraction before a plot is full
+
+		// D3 harvest.
+		WQ:    0.9,                                   // weight on enforced quota vs fair share (1-WQ) = fairshare weight
+		HMult: []float64{0.5, 0.75, 1, 1.25, 1.5, 2}, // harvest multipliers to simulate
+
+		// D6 proposals.
+		GateB:     0,   // proposal gate bias
+		GateA:     1,   // gate weight on other residents' mean mind
+		GateBm:    1,   // gate weight on our available mind
+		GateC:     1,   // gate penalty for recent proposal activity
+		GateTheta: 0.5, // gate probability threshold for proposing (when governed)
+		LambdaM:   0.8, // legacy motion smoothing; unused in this build
+		NSim:      3,   // top motions fully simulated
+		MMax:      1,   // max proposals submitted per day
+		EtaRel:    1,   // scale on the motion-relevance prior
+
+		// D8/D9/D13 transfers and relief.
+		EtaDon:       1,   // donation propensity to blighted plots (weighted by compliance)
+		EtaGift:      1,   // gift value scale when transferring to others
+		EtaExt:       0.5, // legacy external-transfer scale; unused in this build
+		EtaPeer:      1,   // peer-transfer propensity (weighted by compliance)
+		Rho:          2,   // exponent on own compliance in transfer propensities
+		InsPrior:     0.2, // assumed carrots/resident/day paid into pools once Trade exists
+		ReliefMargin: 1.5, // each Trade holder sends this x (need / helpers) to a blighted plot
+		FeasMargin:   0.1, // extra meal share added to projected need in the survival guard
+
+		// D10 sanctions.
+		EtaDet: 0.5, // value weight for sanctioning a detected breach (severity x target compliance)
+
+		// Empathy.
+		WEmp: 5, // empathy EMA horizon: higher = slower adaptation to observed empathy
 	}
 }
 

@@ -105,12 +105,26 @@ test("decodeMemory rejects other shapes and survives truncation", () => {
   assert.equal(decodeMemory({ c: { v: 1 }, b: truncated }).entries.length, 0);
 });
 
-test("absoluteDay ignores cluster centres", () => {
+test("absoluteDay reads the stored absolute day and ignores cluster centres", () => {
   const [, centre, second] = decodeMemory(memory).entries;
-  assert.equal(absoluteDay(second, 30), 4);
-  assert.equal(absoluteDay({ ...second, mo: 2 }, 30), 34);
-  assert.equal(absoluteDay(centre, 30), null);
-  assert.equal(absoluteDay(second, 0), 4);
+  assert.equal(absoluteDay(second), 4);
+  assert.equal(absoluteDay({ ...second, mo: 2, day: 34 }), 34);
+  assert.equal(absoluteDay(centre), null);
+});
+
+test("decodeMemory reads today's queued entries from core.pe", () => {
+  const queued = { ...bank[0], ph: 2, day: 6, hasG: false };
+  const decoded = decodeMemory({
+    c: { v: 3, pe: pack([queued]) },
+    b: pack(bank),
+  });
+  assert.equal(decoded.entries.length, 3);
+  assert.equal(decoded.pending.length, 1);
+  assert.equal(decoded.pending[0].index, 3);
+  assert.equal(decoded.pending[0].pending, true);
+  assert.equal(decoded.pending[0].ph, 2);
+  assert.equal(decoded.pending[0].day, 6);
+  assert.deepEqual(decodeMemory(memory).pending, []);
 });
 
 test("zStats standardises one phase and floors the deviation", () => {

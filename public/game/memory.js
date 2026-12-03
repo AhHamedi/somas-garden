@@ -29,12 +29,22 @@ const DEFAULT_RETRIEVAL = {
 
 const AUX = 10;
 
-/** Decodes {c, b} into {core, entries}. Returns null for any other memory shape. */
+/**
+ * Decodes {c, b} into {core, entries, pending}. `entries` is the committed
+ * bank; `pending` is today's queue (`core.pe`), which joins the bank at close.
+ * Returns null for any other memory shape.
+ */
 export function decodeMemory(raw) {
   if (!raw || typeof raw !== "object") return null;
   const core = raw.c;
   if (!core || typeof core !== "object" || !Number.isInteger(core.v)) return null;
-  return { core, entries: decodeBank(raw.b) };
+  const entries = decodeBank(raw.b);
+  const pending = decodeBank(core.pe);
+  for (let i = 0; i < pending.length; i++) {
+    pending[i].index = entries.length + i;
+    pending[i].pending = true;
+  }
+  return { core, entries, pending };
 }
 
 function base64Floats(value) {
@@ -98,9 +108,9 @@ function decodeBank(value) {
 }
 
 /** Absolute day of a normal entry; null for a cluster centre. */
-export function absoluteDay(entry, daysPerMonth) {
+export function absoluteDay(entry) {
   if (entry.mo < 1) return null;
-  return (entry.mo - 1) * Math.max(1, daysPerMonth) + entry.day;
+  return entry.day;
 }
 
 /** Mean/sd of each state feature over one phase, floored at 0.05 like zFor. */
