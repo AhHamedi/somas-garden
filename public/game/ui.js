@@ -33,6 +33,15 @@ import {
 } from "/game/model.js";
 import { $, icon, setHTML, avatar, meter, chip } from "/game/dom.js";
 import { statuteBook } from "/game/statute-book.js";
+import {
+  absoluteDay,
+  accuracySummary,
+  actualReturn,
+  decodeMemory,
+  phaseName,
+  retrievalOptions,
+  retrieve,
+} from "/game/memory.js";
 
 const PHASE_ICONS = [
   "sun",
@@ -280,6 +289,23 @@ function wireInspector(app, el) {
   );
   el.querySelectorAll("[data-motion]").forEach(
     (b) => (b.onclick = () => app.actions.openMotion(b.dataset.motion)),
+  );
+  el.querySelectorAll("[data-mem-entry]").forEach(
+    (row) =>
+      (row.onclick = () => {
+        app.memoryPick = {
+          key: `${app.pb.id}:${app.sel.agent}`,
+          index: Number(row.dataset.memEntry),
+        };
+        app.actions.refresh();
+      }),
+  );
+  el.querySelectorAll("[data-mem-refresh]").forEach(
+    (b) =>
+      (b.onclick = () => {
+        app.memoryCache?.delete(`${app.pb.id}:${app.sel.agent}`);
+        app.actions.refresh();
+      }),
   );
   el.querySelectorAll("[data-sort]").forEach(
     (b) =>
@@ -852,9 +878,177 @@ function renderAgent(app, el) {
       <div><dt>Thought</dt><dd>${fmt(a.thought, 1)}</dd></div><div><dt>Politics</dt><dd>${fmt(a.politicalMind, 1)}</dd></div>
       <div><dt>Active days</dt><dd>${fmt(a.activeDays)}</dd></div><div><dt>Exclusions</dt><dd>${fmt(a.exclusions ?? a.deaths)}</dd></div>
     </dl></div></div>
+    ${memorySection(app, a)}
     ${agentDonations(app, ix, transferStats)}
     ${a.error ? `<div class="section"><p class="note fail">${esc(a.error)}</p></div>` : ""}`;
   inspectorShell(app, el, head, "", body);
+}
+
+function memorySection(app, a) {
+  const team = app.ix.s.teams[a.team];
+  if (!team?.strategyId && !team?.coursework) return "";
+  const key = `${app.pb.id}:${a.id}`;
+  const cache = (app.memoryCache ||= new Map());
+  let state = cache.get(key);
+  if (!state) {
+    state = { loading: true };
+    cache.set(key, state);
+    app
+      .api(`/runs/${app.pb.id}/agents/${a.id}`)
+      .then((view) =>
+        cache.set(key, { memory: view.memory, decoded: decodeMemory(view.memory) }),
+      )
+      .catch((error) => cache.set(key, { error }))
+      .finally(() => {
+        if (app.sel.agent === a.id) app.actions.refresh();
+      });
+  }
+  if (state.loading)
+    return section(
+      app,
+      "agentMemory",
+      "Memory",
+      '<p class="note">Reading the agent’s private memory bank…</p>',
+    );
+  if (state.error)
+    return section(
+      app,
+      "agentMemory",
+      "Memory",
+      `<p class="note fail">${esc(state.error.message || "Private memory is unavailable for this run.")}</p><p class="note">Live runs and recent checkpoints expose private memory; archived replays do not.</p><button class="btn" data-mem-refresh>Try again</button>`,
+    );
+  const decoded = state.decoded || (state.decoded = decodeMemory(state.memory));
+  if (!decoded) {
+    const empty =
+      !state.memory ||
+      (typeof state.memory === "object" && !Object.keys(state.memory).length);
+    if (empty)
+      return section(
+        app,
+        "agentMemory",
+        "Memory",
+        '<p class="note">This agent does not keep a private memory bank.</p>',
+      );
+    const raw = JSON.stringify(state.memory, null, 2);
+    return section(
+      app,
+      "agentMemory",
+      "Memory",
+      `<p class="note">This agent keeps a memory in a different format.</p><details class="mem-raw-wrap"><summary>Raw memory JSON</summary><pre class="mem-raw">${esc(raw.slice(0, 12000))}</pre></details>`,
+      `<button class="link" data-mem-refresh>Refresh</button>`,
+    );
+  }
+  const days = app.ix.s.settings?.days || 30;
+  const shownDay = app.ix.s.absoluteDay;
+  const visible = decoded.entries.filter(
+    (entry) => entry.mo < 1 || absoluteDay(entry, days) <= shownDay,
+  );
+  const hidden = decoded.entries.length - visible.length;
+  const clusters = visible.filter((entry) => entry.isCluster);
+  const regular = visible.filter((entry) => !entry.isCluster);
+  const pick = app.memoryPick?.key === key ? app.memoryPick.index : null;
+  let selected = visible.find((entry) => entry.index === pick) || null;
+  if (!selected) {
+    const decisions = regular.filter((entry) => entry.ph > 0);
+    selected = decisions.at(-1) || regular.at(-1) || clusters.at(-1) || null;
+  }
+  const detail = selected
+    ? memoryDetail(selected, visible, decoded.core, days)
+    : '<p class="note">No memories have been committed yet.</p>';
+  const clusterRows = clusters
+    .slice()
+    .sort((a, b) => b.w - a.w)
+    .slice(0, 40)
+    .map(
+      (entry) =>
+        `<tr data-mem-entry="${entry.index}" class="${selected?.index === entry.index ? "is-selected" : ""}"><td>${esc(phaseName(entry.ph))}</td><td>${fmt(entry.day)}</td><td>${fmt(entry.w)}</td><td>${entry.hasG ? "known" : "modelled"}</td></tr>`,
+    )
+    .join("");
+  const recent = regular.slice(-250).reverse();
+  const bankRows = recent
+    .map(
+      (entry) =>
+        `<tr data-mem-entry="${entry.index}" class="${selected?.index === entry.index ? "is-selected" : ""}"><td>${esc(phaseName(entry.ph))}</td><td>M${fmt(entry.mo)} · D${fmt(entry.day)}</td><td>${entry.p[3] > 0 ? fmt(entry.p[3], 2) : "—"}</td><td>${fmt(entry.p[0], 2)}</td><td>${fmt(entry.p[1], 2)}</td><td>${fmt(entry.p[2], 2)}</td><td>${entry.hasG ? "✓" : ""}</td></tr>`,
+    )
+    .join("");
+  const accuracy = accuracySummary(decoded.core).filter((row) => row.n > 0);
+  const accuracyRows = accuracy
+    .map(
+      (row) =>
+        `<tr><td>${esc(phaseName(row.ph))}</td><td>${fmt(row.n)}</td><td>${fmt(row.mod, 3)}</td><td>${fmt(row.mem, 3)}</td><td>${fmt(row.acc, 3)}</td></tr>`,
+    )
+    .join("");
+  const body = `
+    <p class="note">${plural(regular.length, "decision")} · ${plural(clusters.length, "cluster centre")}${hidden > 0 ? ` · ${plural(hidden, "newer memory")} beyond day ${fmt(shownDay)} hidden` : ""}</p>
+    ${detail}
+    ${
+      clusters.length
+        ? `<div class="section-head"><h3>Cluster centres</h3><span class="note">${clusters.length}</span></div><div class="mem-table-wrap"><table class="table mem-table"><thead><tr><th>Phase</th><th>Day</th><th>Weight</th><th>Return</th></tr></thead><tbody>${clusterRows}</tbody></table></div>`
+        : ""
+    }
+    <div class="section-head"><h3>Memory bank</h3><span class="note">${regular.length > recent.length ? `newest ${fmt(recent.length)} of ${fmt(regular.length)}` : plural(regular.length, "entry", "entries")}</span></div>
+    ${
+      recent.length
+        ? `<div class="mem-table-wrap"><table class="table mem-table"><thead><tr><th>Phase</th><th>Day</th><th>w(s)</th><th>Model</th><th>Memory</th><th>Naive</th><th>Return</th></tr></thead><tbody>${bankRows}</tbody></table></div>`
+        : '<p class="note">The bank is empty.</p>'
+    }
+    ${
+      accuracyRows
+        ? `<details class="mem-accuracy"><summary>Memory vs model accuracy by phase</summary><table class="table mem-table"><thead><tr><th>Phase</th><th>Scored</th><th>Model MSE</th><th>Memory MSE</th><th>Accuracy weight</th></tr></thead><tbody>${accuracyRows}</tbody></table></details>`
+        : ""
+    }`;
+  return section(
+    app,
+    "agentMemory",
+    "Memory",
+    body,
+    `<button class="link" data-mem-refresh>Refresh</button>`,
+  );
+}
+
+function memoryDetail(entry, visible, core, days) {
+  const options = retrievalOptions(core);
+  const abs = absoluteDay(entry, days);
+  const pool = visible.filter((other) => {
+    if (other.ph !== entry.ph || other.index === entry.index) return false;
+    if (entry.isCluster || other.isCluster) return true;
+    const otherDay = absoluteDay(other, days);
+    return otherDay !== null && abs !== null && otherDay < abs;
+  });
+  const hits = retrieve(pool, entry, options);
+  const top = hits.slice(0, 10);
+  const w = entry.p[3];
+  const hasW = Number.isFinite(w) && w >= 0;
+  const actual = actualReturn(entry, core?.p);
+  const share = hasW ? Math.max(0, Math.min(1, w)) : 0;
+  const neighbourRows = top
+    .map((hit, i) => {
+      const other = hit.entry;
+      return `<tr data-mem-entry="${other.index}"><td>${i + 1}</td><td>#${other.index}</td><td>${esc(phaseName(other.ph))}</td><td>${other.isCluster ? "cluster" : `M${fmt(other.mo)} · D${fmt(other.day)}`}</td><td>${fmt(hit.sim, 3)}</td><td>${fmt(hit.p, 3)}</td><td>${fmt(hit.actionSim, 3)}</td><td>${fmt(hit.local, 3)}</td><td>${other.isCluster ? chip("cluster") : ""}</td></tr>`;
+    })
+    .join("");
+  return `<div class="mem-detail">
+    <div class="mem-detail-head"><div><strong>${esc(phaseName(entry.ph))}</strong><span>${entry.isCluster ? `cluster centre · ${plural(entry.w, "memory", "memories")}` : `Month ${fmt(entry.mo)}, day ${fmt(entry.day)} · bank #${entry.index}`}</span></div>${entry.isCluster ? chip("cluster") : ""}</div>
+    ${
+      hasW
+        ? `<div class="mem-weight"><span class="mem-weight-bar" title="Memory weight w(s)"><i style="width:${Math.round(share * 100)}%"></i></span><span><b>w(s) ${fmt(w, 2)}</b> memory · ${fmt(1 - w, 2)} rules model + heuristic</span></div>`
+        : '<p class="note">No w(s) was recorded for this entry.</p>'
+    }
+    <dl class="kv mem-kv">
+      <div><dt>Model f(s,a)</dt><dd>${fmt(entry.p[0], 3)}</dd></div>
+      <div><dt>Memory f_mem</dt><dd>${fmt(entry.p[1], 3)}</dd></div>
+      <div><dt>Naive</dt><dd>${fmt(entry.p[2], 3)}</dd></div>
+      <div><dt>w(s)</dt><dd>${hasW ? fmt(w, 3) : "—"}</dd></div>
+      ${actual === null ? "" : `<div><dt>Actual return</dt><dd>${fmt(actual, 3)}</dd></div>`}
+    </dl>
+    <div class="section-head"><h3>Main memories used</h3><span class="note">${top.length} of ${hits.length} state neighbours</span></div>
+    ${
+      top.length
+        ? `<div class="mem-table-wrap"><table class="table mem-table"><thead><tr><th>#</th><th>Bank</th><th>Phase</th><th>Day</th><th>State sim</th><th>Branch p</th><th>Action sim</th><th>Local share</th><th></th></tr></thead><tbody>${neighbourRows}</tbody></table></div>`
+        : '<p class="note">No earlier memories of this phase were found.</p>'
+    }
+    <p class="note">State similarity is recomputed from the surviving bank using the same root retrieval and action weighting as the lookahead. Cluster centres reflect the latest snapshot.</p>
+  </div>`;
 }
 
 function agentDonations(app, ix, stats) {
