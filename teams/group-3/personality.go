@@ -110,12 +110,12 @@ func defaultParams() Params {
 		Tau:      0.2,       // softmax temperature: smaller = sharper branch choice
 		Kappa:    0,         // support shrinkage: confidence = mass/(mass+kappa)
 		MemMode:  "local",   // "local" = action-matched neighbours, "level" = ignore action
-		KRoot:    5,         // state neighbours retrieved at the root
+		KRoot:    8,         // state neighbours retrieved at the root
 		HA:       0.15,      // action-similarity bandwidth in "local" mode (higher reduces the similarity value closer to our action node)
 		NA:       3,         // action-matched memories for half-weight local estimate higher (towards 10) means that decisions are more action based
 		// wheras the lower NA is more state based
 		DayWin: 120, // only match memories within this many days of the month
-		N0:     50,  // scored predictions before memory gets half accuracy weight
+		N0:     10,  // scored predictions before memory gets half accuracy weight (lower = trust memory sooner)
 
 		// Evaluation, model projection and action choice.
 		KCand:       8,    // residents fully evaluated for ranking (D2) and sanctions (D13)

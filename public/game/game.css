@@ -5226,6 +5226,18 @@ body.resizing .inspector {
 }
 
 /* empathy memory inspector */
+.mem-phases {
+  flex-wrap: wrap;
+  margin: 0 0 4px;
+}
+.mem-phases button span {
+  margin-left: 5px;
+  opacity: 0.65;
+  font-variant-numeric: tabular-nums;
+}
+.mem-phases button:disabled {
+  opacity: 0.35;
+}
 .mem-detail {
   display: grid;
   gap: 10px;

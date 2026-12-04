@@ -302,6 +302,16 @@ function wireInspector(app, el) {
         app.actions.refresh();
       }),
   );
+  el.querySelectorAll("[data-mem-phase]").forEach(
+    (b) =>
+      (b.onclick = () => {
+        app.memoryPick = {
+          key: `${app.pb.id}:${app.sel.agent}`,
+          phase: Number(b.dataset.memPhase),
+        };
+        app.actions.refresh();
+      }),
+  );
   el.querySelectorAll("[data-mem-refresh]").forEach(
     (b) =>
       (b.onclick = () => {
@@ -620,6 +630,14 @@ function assemblyView(app, p) {
 }
 
 const PHASE_NAME = Object.fromEntries(PHASES.map((p) => [p.id, p.name]));
+const PHASE_CODE = {
+  harvest_order: 1,
+  harvest: 2,
+  proposals: 3,
+  voting: 4,
+  transfers: 5,
+  eating: 6,
+};
 
 // Events that read better one per line: transfers and sanctions name a
 // counterparty, while queues and breaches need the residents involved.
@@ -954,14 +972,38 @@ function memorySection(app, a) {
   const queuedRegular = queued.filter((entry) => !entry.isCluster);
   const timeline = [...regular, ...queuedRegular];
   const allVisible = [...visible, ...queued];
-  const pick = app.memoryPick?.key === key ? app.memoryPick.index : null;
-  let selected = allVisible.find((entry) => entry.index === pick) || null;
+  const latestOfPhase = (ph) =>
+    timeline
+      .filter((entry) => entry.ph === ph)
+      .sort((a, b) => (absoluteDay(a) ?? 0) - (absoluteDay(b) ?? 0) || a.index - b.index)
+      .at(-1) || null;
+  const currentPhase = PHASE_CODE[app.ix.s.phase] ?? null;
+  const pick = app.memoryPick?.key === key ? app.memoryPick : null;
+  let selected =
+    pick?.index != null
+      ? allVisible.find((entry) => entry.index === pick.index) || null
+      : null;
+  if (!selected && pick?.phase != null) selected = latestOfPhase(pick.phase);
+  if (!selected && currentPhase != null) {
+    selected =
+      timeline
+        .filter((entry) => entry.ph === currentPhase && absoluteDay(entry) === shownDay)
+        .sort((a, b) => a.index - b.index)
+        .at(-1) || null;
+  }
   if (!selected) {
     const decisions = timeline
       .filter((entry) => entry.ph > 0)
       .sort((a, b) => (absoluteDay(a) ?? 0) - (absoluteDay(b) ?? 0) || a.ph - b.ph);
     selected = decisions.at(-1) || timeline.at(-1) || clusters.at(-1) || null;
   }
+  const phasePicker = [1, 2, 3, 4, 5, 6]
+    .map((ph) => {
+      const n = timeline.filter((entry) => entry.ph === ph).length;
+      const active = selected?.ph === ph;
+      return `<button data-mem-phase="${ph}" aria-pressed="${active}" ${n ? "" : "disabled"}>${esc(phaseName(ph))}${n ? `<span>${n}</span>` : ""}</button>`;
+    })
+    .join("");
   const detail = selected
     ? memoryDetail(selected, visible, decoded.core, timeline)
     : '<p class="note">No memories have been committed yet.</p>';
@@ -996,6 +1038,7 @@ function memorySection(app, a) {
     .join("");
   const body = `
     <p class="note">${plural(regular.length, "committed decision")}${queuedRegular.length ? ` · ${plural(queuedRegular.length, "queued decision")}` : ""} · ${plural(clusters.length, "cluster centre")}${hidden > 0 ? ` · ${plural(hidden, "newer memory")} beyond day ${fmt(shownDay)} hidden` : ""}</p>
+    <div class="seg mem-phases" role="group" aria-label="Decision phase">${phasePicker}</div>
     ${detail}
     ${
       clusters.length
