@@ -146,13 +146,13 @@ func defaultParams() Params {
 		ReliefProb: 0.8,  // assumed success chance of blight relief in the model
 
 		// D1 placement.
-		WSun:       1, // weight on plot regeneration (sun)
-		WFood:      1, // weight on expected spare food above need
-		WSoc:       1, // weight on residents' cooperative score
-		WSim:       1, // weight on compatibility with residents
-		WGreed:     1, // penalty weight for greedy residents
-		TauPlace:   0, // placement temperature (0 = always best plot)
-		PlaceSlack: 0, // allowed over-capacity fraction before a plot is full
+		WSun:       1, // unused since empathic placement (audit Round 20)
+		WFood:      1, // unused since empathic placement
+		WSoc:       1, // unused since empathic placement
+		WSim:       1, // unused since empathic placement
+		WGreed:     1, // unused since empathic placement
+		TauPlace:   2, // placement softmax temperature over plot scores (utility units); 2 tested best (audit Round 20)
+		PlaceSlack: 0, // unused since empathic placement
 
 		// D3 harvest.
 		WQ:    0.9,                                   // weight on enforced quota vs fair share (1-WQ) = fairshare weight
