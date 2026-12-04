@@ -125,6 +125,10 @@ type Core struct {
 	// Instrumentation per phase code (0–6).
 	Ins [7][4]float64 `json:"is"` // decisions, Σ w_root, decisions with w_root > 0.05, choices memory changed
 	Acc [7][8]float64 `json:"ac"` // n, Σact, Σact², Σ(model−act)², Σ(mem−act)², Σ(naive−act)², Σ(blend−act)², Σ w
+	// Month whose end last decayed Acc by AccDecay, and the undecayed count of
+	// scored predictions per phase, which sets wAcc's n/(n+N0) confidence.
+	AccMo int        `json:"am,omitempty"`
+	AccN  [7]float64 `json:"an"`
 	// Per month: decisions, Σ w_root, choices memory changed, scored predictions,
 	// Σ(model−act)², Σ(mem−act)², Σact, Σact².
 	Mo [][8]float64 `json:"mo,omitempty"`

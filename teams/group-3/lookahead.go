@@ -252,12 +252,13 @@ func (s *State) wAcc(ph int) float64 {
 		return 0
 	}
 	a := s.C.Acc[ph]
-	n := a[0]
-	if n == 0 {
+	if a[0] == 0 {
 		return 0
 	}
-	mod, mem := a[3]/n, a[4]/n
-	return mod / math.Max(1e-9, mod+mem) * n / (n + s.Par.N0)
+	// The error ratio uses the decayed sums (recent months count most); the
+	// confidence term uses every prediction scored so far, which decay must not shrink.
+	n := s.C.AccN[ph]
+	return a[3] / math.Max(1e-9, a[3]+a[4]) * n / (n + s.Par.N0)
 }
 
 // ---- Bank maintenance ----
@@ -315,6 +316,16 @@ func (s *State) predict(l *look, x, a []float32) [4]float32 {
 // fillReturns sets G = (cumulative at month end) − Cum for this month's
 // memories and scores the predictions made at the time against it.
 func (s *State) fillReturns() {
+	// Fade earlier months before scoring this one, once per month, so wAcc
+	// follows memory's recent accuracy rather than the whole run's.
+	if s.C.AccMo != s.V.Month {
+		for ph := range s.C.Acc {
+			for k := range s.C.Acc[ph] {
+				s.C.Acc[ph][k] *= s.Par.AccDecay
+			}
+		}
+		s.C.AccMo = s.V.Month
+	}
 	end := s.cum()
 	gf, gm := s.gFood(s.Self), s.gMind(s.Self)
 	for i := range s.bank() {
@@ -332,6 +343,7 @@ func (s *State) fillReturns() {
 			bl := w*mem + (1-w)*mod
 			a := &s.C.Acc[e.Ph]
 			a[0]++
+			s.C.AccN[e.Ph]++
 			a[1] += act
 			a[2] += act * act
 			a[3] += (mod - act) * (mod - act)

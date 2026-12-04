@@ -55,6 +55,7 @@ type Params struct {
 	NA            float64 // action-matched memories needed before the action-local estimate gets half weight
 	DayWin        float64 // memories are only matched within this many days of the month of today
 	N0            float64 // scored predictions before memory gets half its accuracy weight
+	AccDecay      float64 // each month end, earlier months' accuracy sums are scaled by this (1 = whole run counts equally)
 	KCand         int     // D2 and D13: residents fully evaluated, chosen by a cheap score
 	ECapExtra     int
 	PExclSelf     float64 // value we place on our own survival: penalty in V if we are (projected to be) excluded
@@ -83,6 +84,7 @@ type Params struct {
 	GateB, GateA, GateBm, GateC, GateTheta, LambdaM float64
 	NSim, MMax                                      int
 	EtaRel                                          float64
+	EtaRevoke                                       float64 // extra scale on the revoke-officer prior: its seven terms sum to ±3.5
 	// D8, D9, D13 transfers.
 	EtaDon, EtaGift, EtaExt, EtaPeer, Rho float64
 	InsPrior                              float64 // carrots per resident per day assumed paid into relief pools once a plot has Trade
@@ -116,6 +118,9 @@ func defaultParams() Params {
 		// wheras the lower NA is more state based
 		DayWin: 120, // only match memories within this many days of the month
 		N0:     10,  // scored predictions before memory gets half accuracy weight (lower = trust memory sooner)
+		// Recent accuracy counts most: month 1, scored before memory had any
+		// history, otherwise held wAcc near 0.5 after memory became the better predictor.
+		AccDecay: 0.7,
 
 		// Evaluation, model projection and action choice.
 		KCand:       8,    // residents fully evaluated for ranking (D2) and sanctions (D13)
@@ -166,8 +171,9 @@ func defaultParams() Params {
 		GateTheta: 0.5, // gate probability threshold for proposing (when governed)
 		LambdaM:   0.8, // legacy motion smoothing; unused in this build
 		NSim:      3,   // top motions fully simulated
-		MMax:      1,   // max proposals submitted per day
+		MMax:      2,   // max proposals submitted per day (each still needs ProposalCost mind)
 		EtaRel:    1,   // scale on the motion-relevance prior
+		EtaRevoke: 0.3, // revoke prior: an idle but blameless Trade holder scored up to +1.5 unscaled
 
 		// D8/D9/D13 transfers and relief.
 		EtaDon:       1,   // donation propensity to blighted plots (weighted by compliance)

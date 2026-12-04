@@ -327,7 +327,7 @@ func compileStrategy(rec strategyRecord) error {
 		if err := os.WriteFile(metadata+".tmp", b, 0600); err != nil {
 			return err
 		}
-		if err := os.Rename(metadata+".tmp", metadata); err != nil {
+		if err := replaceFile(metadata+".tmp", metadata); err != nil {
 			return err
 		}
 	}

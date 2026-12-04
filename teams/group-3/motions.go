@@ -76,7 +76,10 @@ func (s *State) motionZ(in Proposal) float64 {
 			h := s.rec(tr)
 			short := clamp((pr.TDelP-pr.TDel)/2, 0, 1)
 			ten := clamp(float64(v.AbsoluteDay-pr.TSince)/days, 0, 1)
-			return c5(short) + c5(ten) + c5(clamp(h.ReqR/2, 0, 1)) - c5(clamp(h.ToUs/5, 0, 1)) - c5(s.gen(tr)) - c5(clamp(pr.Relief/2, 0, 1)) - c5(f.expo)
+			// Scaled down (EtaRevoke): four subtracted terms each add +0.5 when the
+			// holder has had nothing to give, so the unscaled sum unseated Trade
+			// holders who were idle rather than at fault.
+			return s.Par.EtaRevoke * (c5(short) + c5(ten) + c5(clamp(h.ReqR/2, 0, 1)) - c5(clamp(h.ToUs/5, 0, 1)) - c5(s.gen(tr)) - c5(clamp(pr.Relief/2, 0, 1)) - c5(f.expo))
 		}
 		friends := 0.0
 		for _, id := range s.others() {

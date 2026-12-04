@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	randv2 "math/rand/v2"
 	"net/http"
 	"os"
@@ -125,7 +126,22 @@ func saveCheckpoint(id string, index int, world *society.World) error {
 		_ = os.Remove(name + ".tmp")
 		return e
 	}
-	return os.Rename(name+".tmp", name)
+	return replaceFile(name+".tmp", name)
+}
+
+// replaceFile renames src over dst. On Windows the rename fails with "Access is
+// denied" while another handle holds dst open, such as a request reading the
+// run index, an antivirus scan or a file watcher. Those holds are brief, so
+// retry for up to about two seconds before reporting the error.
+func replaceFile(src, dst string) error {
+	var e error
+	for attempt := 1; attempt <= 20; attempt++ {
+		if e = os.Rename(src, dst); e == nil || !errors.Is(e, fs.ErrPermission) {
+			return e
+		}
+		time.Sleep(time.Duration(attempt) * 10 * time.Millisecond)
+	}
+	return e
 }
 
 func readCheckpoint(id string, index int) (*society.World, error) {
@@ -170,7 +186,7 @@ func (s *societyRun) saveFrame() error {
 		_ = os.Remove(name + ".tmp")
 		return e
 	}
-	if e = os.Rename(name+".tmp", name); e != nil {
+	if e = replaceFile(name+".tmp", name); e != nil {
 		return e
 	}
 	// The index is the commit marker. A crash before its replacement leaves the
@@ -197,7 +213,7 @@ func (s *societyRun) saveIndex() error {
 	if e = os.WriteFile(p+".tmp", b, 0600); e != nil {
 		return e
 	}
-	return os.Rename(p+".tmp", p)
+	return replaceFile(p+".tmp", p)
 }
 func loadRun(id string) (*societyRun, error) {
 	if !validRunID(id) {
