@@ -10,3 +10,5 @@ Our current research areas:
 6) Interaction between irrational and rational prediction in societies.
 
 Feedback on these research questions? Which to remove? And which experiments could we run which would be relevant to current discourse in the field?
+
+Are there good real life examples/existing theory apart from the ones we mentionned which relate to our investigations?
