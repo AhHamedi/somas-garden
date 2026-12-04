@@ -19,7 +19,7 @@ Each dial was re-tuned on the current rules: we swept it from 0 to 1 and took th
 
 Tested locally on 20 seeds against Wardens, Locusts, Envoys, Barons and Sunchasers (our team's mean satisfaction per month / everyone's survival):
 
-| World | v5 | v4 |
-| --- | --- | --- |
-| Default | 240.8 / 94% | 229.4 / 94% |
+| World                         | v5          | v4          |
+| ----------------------------- | ----------- | ----------- |
+| Default                       | 240.8 / 94% | 229.4 / 94% |
 | Harsh (growth 35%, blight 5%) | 229.6 / 89% | 222.9 / 89% |
