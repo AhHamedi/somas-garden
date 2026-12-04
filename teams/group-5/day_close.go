@@ -120,7 +120,7 @@ func (m *memory) closePlots(v View, morning []plotMemory, day dailyEvidence) {
 		if old.FieldStockSeen {
 			observedHarvest := float64(day.harvestByPlot[p.ID])
 			observedSupply := float64(postHarvest-old.FieldStock) + observedHarvest
-			expectedSupply := expectedFieldGrowth(v, p, old.FieldStock, n)
+			expectedSupply := expectedFieldGrowth(v, p.Capacity, old.FieldStock, n)
 			shock := observedSupply - expectedSupply
 			if fieldFlowSeen {
 				fieldHarvest = 0.6*fieldHarvest + 0.4*observedHarvest

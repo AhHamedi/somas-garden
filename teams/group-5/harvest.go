@@ -186,7 +186,7 @@ func (m *memory) reserveDays(v View) int {
 			demand = math.Max(demand, prior.FieldHarvest)
 		}
 	}
-	production := expectedFieldGrowth(v, p, int(stock), n)
+	production := expectedFieldGrowth(v, p.Capacity, int(stock), n)
 	if prior.FieldFlowSeen {
 		production += math.Min(0, prior.FieldShock)
 	}
@@ -227,18 +227,18 @@ func (m *memory) reserveFood(v View) int {
 }
 
 // expectedFieldGrowth mirrors both current and legacy world growth rules.
-func expectedFieldGrowth(v View, p PlotView, stock, residents int) float64 {
-	if stock <= 0 || p.Capacity <= 0 || residents <= 0 {
+func expectedFieldGrowth(v View, capacity, stock, residents int) float64 {
+	if stock <= 0 || capacity <= 0 || residents <= 0 {
 		return 0
 	}
 	settings := v.Settings
-	room := float64(max(0, p.Capacity-stock))
+	room := float64(max(0, capacity-stock))
 	if room == 0 {
 		return 0
 	}
 	if settings.ProductiveCapacity > 0 {
-		workers := math.Min(float64(residents), float64(p.Capacity)/settings.ProductiveCapacity)
-		return math.Min(room, math.Max(0, settings.Growth*workers*float64(stock)/float64(p.Capacity)))
+		workers := math.Min(float64(residents), float64(capacity)/settings.ProductiveCapacity)
+		return math.Min(room, math.Max(0, settings.Growth*workers*float64(stock)/float64(capacity)))
 	}
 	return math.Min(room, float64(stock)*float64(settings.DailyGrowthPercent)/100)
 }
