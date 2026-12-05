@@ -19,11 +19,11 @@ Open `.local/agent-experiments/fred-blight/blight-sweep.svg` in a browser. The a
 
 Each column follows one plot pair. The solid line shows the plot containing FRED and the dashed line shows its control. Read across the horizontal axis to see how each outcome changes with blight.
 
-| Row | What it measures |
-| --- | --- |
-| Survival | Percentage of possible resident-days lived. The first three columns track the partner team's residents. The fourth tracks all residents on each plot. |
+| Row                   | What it measures                                                                                                                                        |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Survival              | Percentage of possible resident-days lived. The first three columns track the partner team's residents. The fourth tracks all residents on each plot.   |
 | Day of first shortage | Mean first day when closing stock fell below one daily ration for the original population. A month without a shortage counts as day 31 in a 30-day run. |
-| Ration-adequate days | Percentage of occupied days when closing stock could feed every resident still alive on the plot. |
+| Ration-adequate days  | Percentage of occupied days when closing stock could feed every resident still alive on the plot.                                                       |
 
 ## Run a single blight level
 
