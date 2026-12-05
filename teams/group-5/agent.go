@@ -2,6 +2,13 @@
 
 // somas:api=8
 // Team FRED. Decide is the entry point for the coursework simulator.
+// Strategy: restrain harvests to sustain the shared field, then use local rules,
+// elected roles, and public receipts to coordinate aid and respond to breaches.
+// This reflects common-pool resource and Ostrom-style institutional ideas, but
+// is only a heuristic: agents cannot privately coordinate or enforce compliance.
+// When observed depletion makes cooperation unlikely to preserve the field,
+// FRED shifts toward protecting its own food so the individual can survive.
+// Each copy runs independently and carries its own private memory.
 package main
 
 import (
